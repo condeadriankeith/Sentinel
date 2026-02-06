@@ -5,8 +5,195 @@ import fnmatch
 import psutil
 import shutil
 import time
+import queue
+import threading
+import uuid
+import shlex as shlex_module
+from dataclasses import dataclass, field
+from typing import Optional, Callable, Any, Dict
+from enum import Enum
 from audit_logger import audit_logger
 from undo_manager import undo_manager
+
+
+class TaskType(Enum):
+    """Types of tasks for the Lane Queue."""
+    READ = "read"
+    WRITE = "write"
+    COMMAND = "command"
+
+
+@dataclass
+class LaneTask:
+    """A task to be executed in the Lane Queue."""
+    task_id: str
+    task_type: TaskType
+    action: Dict[str, Any]
+    callback: Optional[Callable] = None
+    result: Optional[str] = None
+    completed: threading.Event = field(default_factory=threading.Event)
+
+
+class LaneQueue:
+    """
+    Strict FIFO queue for serialized tool execution.
+    Implements the "Lane" pattern to prevent race conditions.
+    
+    Key constraints:
+    - All tasks executed serially (one at a time)
+    - Write operations block subsequent reads until complete
+    - Provides task_id for tracking and status queries
+    """
+    
+    def __init__(self, toolkit: 'Toolkit' = None):
+        self._queue: queue.Queue[LaneTask] = queue.Queue()
+        self._lock = threading.Lock()
+        self._write_pending = False
+        self._current_task: Optional[LaneTask] = None
+        self._toolkit = toolkit
+        self._running = True
+        self._worker_thread = threading.Thread(target=self._worker, daemon=True, name="LaneWorker")
+        self._worker_thread.start()
+        
+    def set_toolkit(self, toolkit: 'Toolkit'):
+        """Set the toolkit after initialization (for circular dependency)."""
+        self._toolkit = toolkit
+    
+    def enqueue(self, action: dict, callback: Callable = None) -> str:
+        """
+        Add a task to the queue.
+        
+        Args:
+            action: The action dict to execute
+            callback: Optional callback for streaming output
+            
+        Returns:
+            task_id: Unique identifier for tracking this task
+        """
+        task_id = str(uuid.uuid4())[:8]
+        
+        # Determine task type
+        action_type = action.get("type", "")
+        if action_type in ["file_write"]:
+            task_type = TaskType.WRITE
+        elif action_type in ["file_read", "sys_query"]:
+            task_type = TaskType.READ
+        else:
+            task_type = TaskType.COMMAND
+            
+        task = LaneTask(
+            task_id=task_id,
+            task_type=task_type,
+            action=action,
+            callback=callback
+        )
+        
+        with self._lock:
+            if task_type == TaskType.WRITE:
+                self._write_pending = True
+                
+        self._queue.put(task)
+        audit_logger.log_event("LANE_ENQUEUE", f"Task {task_id} ({task_type.value}) added to queue")
+        
+        return task_id
+    
+    def enqueue_and_wait(self, action: dict, callback: Callable = None, timeout: float = 30.0) -> str:
+        """
+        Add a task to the queue and wait for completion.
+        
+        Args:
+            action: The action dict to execute
+            callback: Optional callback for streaming output
+            timeout: Maximum time to wait (seconds)
+            
+        Returns:
+            Result string from the executed action
+        """
+        task_id = str(uuid.uuid4())[:8]
+        
+        action_type = action.get("type", "")
+        if action_type in ["file_write"]:
+            task_type = TaskType.WRITE
+        elif action_type in ["file_read", "sys_query"]:
+            task_type = TaskType.READ
+        else:
+            task_type = TaskType.COMMAND
+            
+        task = LaneTask(
+            task_id=task_id,
+            task_type=task_type,
+            action=action,
+            callback=callback
+        )
+        
+        with self._lock:
+            if task_type == TaskType.WRITE:
+                self._write_pending = True
+                
+        self._queue.put(task)
+        audit_logger.log_event("LANE_ENQUEUE", f"Task {task_id} ({task_type.value}) added to queue (blocking)")
+        
+        # Wait for completion
+        if task.completed.wait(timeout=timeout):
+            return task.result or "Task completed"
+        else:
+            return f"Error: Task {task_id} timed out after {timeout}s"
+    
+    def get_queue_status(self) -> dict:
+        """Get current queue status."""
+        with self._lock:
+            return {
+                "queue_size": self._queue.qsize(),
+                "write_pending": self._write_pending,
+                "current_task": self._current_task.task_id if self._current_task else None
+            }
+    
+    def _worker(self):
+        """Background worker that processes tasks serially."""
+        while self._running:
+            try:
+                # Block until a task is available (with timeout for clean shutdown)
+                try:
+                    task = self._queue.get(timeout=1.0)
+                except queue.Empty:
+                    continue
+                
+                with self._lock:
+                    self._current_task = task
+                
+                audit_logger.log_event("LANE_EXECUTE", f"Executing task {task.task_id}")
+                
+                try:
+                    if self._toolkit:
+                        result = self._toolkit.execute_action(task.action, task.callback)
+                        task.result = result
+                    else:
+                        task.result = "Error: Toolkit not configured"
+                except Exception as e:
+                    task.result = f"Error: {str(e)}"
+                    audit_logger.log_event("LANE_ERROR", f"Task {task.task_id} failed: {e}")
+                
+                with self._lock:
+                    # Clear write pending flag if this was a write
+                    if task.task_type == TaskType.WRITE:
+                        self._write_pending = False
+                    self._current_task = None
+                
+                # Signal completion
+                task.completed.set()
+                self._queue.task_done()
+                
+                audit_logger.log_event("LANE_COMPLETE", f"Task {task.task_id} completed")
+                
+            except Exception as e:
+                audit_logger.log_event("LANE_WORKER_ERROR", str(e))
+    
+    def shutdown(self):
+        """Gracefully shutdown the worker thread."""
+        self._running = False
+        self._worker_thread.join(timeout=5.0)
+
+
 
 class SecurityValidator:
     def __init__(self, policy_path: str = 'security_policy.json'):
@@ -58,7 +245,36 @@ class SecurityValidator:
 
         return {"allowed": False, "risk": "UNKNOWN", "reason": f"Unknown action type: {action_type}"}
 
-    def _validate_command(self, cmd: str) -> dict:
+    def _validate_command(self, cmd: str, admin_mode: bool = False) -> dict:
+        """
+        Validates a command string against security policy.
+        Uses shlex parsing to detect dangerous shell operators.
+        """
+        # Phase 5: Security Hardening - Parse with shlex to detect operators
+        dangerous_operators = ['|', '>', '>>', ';', '&&', '||', '`', '$(' ]
+        
+        if not admin_mode:
+            for op in dangerous_operators:
+                if op in cmd:
+                    audit_logger.log_event("SECURITY_BLOCK", f"Dangerous operator '{op}' detected in: {cmd}")
+                    return {
+                        "allowed": False, 
+                        "risk": "CRITICAL", 
+                        "reason": f"Dangerous shell operator '{op}' detected. Use Admin Mode to bypass."
+                    }
+        
+        # Parse command with shlex for structured validation
+        try:
+            parsed = shlex_module.split(cmd)
+            if not parsed:
+                return {"allowed": False, "risk": "CRITICAL", "reason": "Empty command"}
+            base_cmd = parsed[0].lower()
+        except ValueError as e:
+            # shlex parsing failed (unbalanced quotes, etc.)
+            audit_logger.log_event("SECURITY_WARNING", f"shlex parse failed for: {cmd} - {e}")
+            # Fall back to simple splitting
+            base_cmd = cmd.split()[0].lower() if cmd.split() else ""
+        
         # Check for high risk commands
         for risky in self.policy.get("high_risk_commands", []):
             if risky.lower() in cmd.lower():
@@ -73,8 +289,8 @@ class SecurityValidator:
             is_allowed = True
         else:
             for allowed_cmd in allowed_cmds:
-                # Simple startswith check, can be improved to exact token match
-                if cmd.lower().strip().startswith(allowed_cmd.lower()):
+                # Check against parsed base command for more accurate matching
+                if base_cmd == allowed_cmd.lower() or cmd.lower().strip().startswith(allowed_cmd.lower()):
                     is_allowed = True
                     break
         

@@ -7,6 +7,31 @@ from audit_logger import audit_logger
 # Load environment variables
 load_dotenv()
 
+# Path to SOUL memory file
+SOUL_PATH = os.path.join(os.path.dirname(__file__), 'memory', 'SOUL.md')
+
+
+def load_soul_memory() -> str:
+    """Load the persistent SOUL memory from file."""
+    try:
+        if os.path.exists(SOUL_PATH):
+            with open(SOUL_PATH, 'r', encoding='utf-8') as f:
+                return f.read()
+    except Exception as e:
+        audit_logger.log_event("SOUL_ERROR", f"Failed to load SOUL.md: {e}")
+    return ""
+
+
+def append_to_soul(content: str):
+    """Append content to the SOUL memory file."""
+    try:
+        with open(SOUL_PATH, 'a', encoding='utf-8') as f:
+            f.write(f"\n{content}\n")
+        audit_logger.log_event("SOUL_UPDATE", "Appended new content to SOUL.md")
+    except Exception as e:
+        audit_logger.log_event("SOUL_ERROR", f"Failed to append to SOUL.md: {e}")
+
+
 class OrchestratorAgent:
     def __init__(self):
         self.api_key = os.getenv("GEMINI_API_KEY")
@@ -14,9 +39,18 @@ class OrchestratorAgent:
             raise ValueError("GEMINI_API_KEY not found in .env file.")
         
         genai.configure(api_key=self.api_key)
-        self.model = genai.GenerativeModel('gemini-3-flash-preview') # Using the user-specified preview model
+        self.model = genai.GenerativeModel('gemini-3-flash-preview')
+        
+        # Load SOUL memory at startup
+        self.soul_memory = load_soul_memory()
+        if self.soul_memory:
+            audit_logger.log_event("SOUL_LOADED", f"Loaded {len(self.soul_memory)} chars of persistent memory")
 
-        self.system_prompt = """
+        self.system_prompt = self._build_system_prompt()
+
+    def _build_system_prompt(self) -> str:
+        """Build the system prompt, injecting SOUL memory if available."""
+        base_prompt = """
 You are a strategic planner for 'Project Sentinel', a secure local AI assistant.
 You operate within a STRICT SANDBOX environment to protect the user's system.
 
@@ -49,15 +83,81 @@ IMPORTANT:
 - Do NOT provide markdown blocks (```json). Just raw JSON.
 - Always check if `Sentinel_Sandbox` exists before writing to it.
 """
+        
+        # Inject SOUL memory if available
+        if self.soul_memory:
+            soul_section = f"""
+
+## PERSISTENT MEMORY (Your Soul)
+The following is your persistent memory from past sessions. Use this context to personalize your responses:
+
+{self.soul_memory}
+
+---
+"""
+            return base_prompt + soul_section
+        
+        return base_prompt
+
+    def reload_soul(self):
+        """Reload SOUL memory from disk (for updates during session)."""
+        self.soul_memory = load_soul_memory()
+        self.system_prompt = self._build_system_prompt()
+        audit_logger.log_event("SOUL_RELOADED", "SOUL memory reloaded")
+
+    def consolidate_memory(self):
+        """
+        Use the LLM to summarize recent transcript and append key facts to SOUL.md.
+        This is the "memory compaction" process.
+        """
+        # Get recent transcript
+        recent = audit_logger.get_recent_transcript(n=30)
+        if not recent:
+            return "No transcript to consolidate."
+        
+        # Format transcript for LLM
+        transcript_text = "\n".join([
+            f"[{e.get('role', 'system')}] ({e.get('event', 'text')}): {e.get('content', '')[:200]}"
+            for e in recent
+        ])
+        
+        consolidation_prompt = f"""
+Analyze this conversation transcript and extract KEY FACTS that should be remembered for future sessions.
+Focus on:
+- User preferences (communication style, interests, frequently used tools)
+- Project context (what they're working on, file paths mentioned)
+- Important decisions made
+- Any corrections or clarifications the user provided
+
+Transcript:
+{transcript_text}
+
+Respond with a BRIEF markdown section (2-5 bullet points max) titled with today's date.
+If there's nothing significant to remember, respond with "NO_UPDATE".
+"""
+        
+        try:
+            response = self.model.generate_content([{"role": "user", "parts": [consolidation_prompt]}])
+            summary = response.text.strip()
+            
+            if summary and summary != "NO_UPDATE":
+                import datetime
+                dated_content = f"\n### Session {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}\n{summary}"
+                append_to_soul(dated_content)
+                audit_logger.log_event("MEMORY_CONSOLIDATED", f"Added {len(summary)} chars to SOUL.md")
+                return f"Memory consolidated: {summary[:100]}..."
+            else:
+                return "No significant memories to consolidate."
+                
+        except Exception as e:
+            audit_logger.log_event("CONSOLIDATION_ERROR", str(e))
+            return f"Failed to consolidate memory: {e}"
 
     def _prune_history(self, history: list, max_length: int = 20) -> list:
         """Keeps the history within a manageable size."""
         if not history:
             return []
         
-        # If we have too many messages, keep the last N
-        # Optional: We could try to keep the very first message if it's the user's intent,
-        # but for an autonomous loop, recent context is usually more important.
         if len(history) > max_length:
             return history[-max_length:]
         
@@ -70,11 +170,6 @@ IMPORTANT:
         ]
         
         if history:
-            # History is expected to be a list of {"role": "user"|"model", "parts": [...]}
-            # or simple dicts {"role": "...", "content": "..."} depending on how GUI sends it.
-            # Let's assume the GUI sends compatible format or we convert it.
-            # tailored for Sentinel GUI which might just send text pairs.
-            
             pruned_history = self._prune_history(history)
             
             for msg in pruned_history:
@@ -90,14 +185,16 @@ IMPORTANT:
         """
         Sends the user query to Gemini and returns the parsed JSON plan.
         """
-        # Construct the full prompt context
+        # Log user query
+        audit_logger.log_event("USER_QUERY", user_query)
+        
         messages = self._build_context(user_query, history)
 
         try:
             response = self.model.generate_content(messages)
             text_response = response.text.strip()
             
-            # Remove markdown code blocks if Gemini adds them despite instructions
+            # Remove markdown code blocks if Gemini adds them
             if text_response.startswith("```json"):
                 text_response = text_response[7:]
             if text_response.endswith("```"):
@@ -129,6 +226,9 @@ IMPORTANT:
         Sends the user query to Gemini and returns the parsed JSON plan,
         while streaming the raw text response to the callback.
         """
+        # Log user query
+        audit_logger.log_event("USER_QUERY", user_query)
+        
         messages = self._build_context(user_query, history)
 
         try:
@@ -141,7 +241,6 @@ IMPORTANT:
                 if stream_callback:
                     stream_callback(text_chunk)
             
-            # Post-processing (same as generate_plan)
             text_response = full_text.strip()
             
             if text_response.startswith("```json"):

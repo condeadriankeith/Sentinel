@@ -3,6 +3,8 @@ import threading
 import json
 import re
 import os
+import asyncio
+import requests
 from datetime import datetime
 from PyQt6.QtWidgets import (QApplication, QWidget, QLineEdit, QVBoxLayout, QLabel, 
                              QScrollArea, QFrame, QPushButton, QHBoxLayout, QMessageBox, 
@@ -14,14 +16,122 @@ from PyQt6.QtCore import Qt, pyqtSignal, QObject, QTimer, QSize, QThread, pyqtSl
 from PyQt6.QtGui import QColor, QLinearGradient, QBrush, QPalette, QFont, QIcon, QAction, QDesktopServices, QTextCursor, QShortcut, QKeySequence
 from PyQt6.QtCore import QUrl
 
-from orchestrator_agent import OrchestratorAgent
-from executor_agent import SecurityValidator, Toolkit
+# Conditional imports - support both standalone and gateway modes
+try:
+    from orchestrator_agent import OrchestratorAgent
+    from executor_agent import SecurityValidator, Toolkit
+    STANDALONE_AVAILABLE = True
+except ImportError:
+    STANDALONE_AVAILABLE = False
+
 from audit_logger import audit_logger
 from themes import THEMES, get_theme, DARK_THEME, LIGHT_THEME
 from prompt_templates import ALL_TEMPLATES, get_all_categories, get_templates_by_category
 from undo_manager import undo_manager
 
-# --- Async Worker Thread ---
+
+# ============================================================================
+# Gateway Client for distributed mode
+# ============================================================================
+
+class GatewayClient:
+    """
+    Client for communicating with the Sentinel Gateway server.
+    Supports both HTTP REST calls and WebSocket streaming.
+    """
+    
+    def __init__(self, base_url: str = "http://localhost:8000"):
+        self.base_url = base_url
+        self.session_id = None
+        self._connected = False
+    
+    def is_available(self) -> bool:
+        """Check if the Gateway server is reachable."""
+        try:
+            response = requests.get(f"{self.base_url}/", timeout=2)
+            return response.status_code == 200
+        except:
+            return False
+    
+    def start_session(self) -> str:
+        """Start a new session with the Gateway."""
+        try:
+            response = requests.post(f"{self.base_url}/session/start", timeout=5)
+            if response.status_code == 200:
+                data = response.json()
+                self.session_id = data.get("session_id")
+                self._connected = True
+                return self.session_id
+        except Exception as e:
+            audit_logger.log_event("GATEWAY_ERROR", f"Failed to start session: {e}")
+        return None
+    
+    def send_query(self, query: str) -> dict:
+        """Send a query to the Gateway and get the response."""
+        try:
+            response = requests.post(
+                f"{self.base_url}/chat",
+                json={"query": query, "session_id": self.session_id},
+                timeout=60
+            )
+            if response.status_code == 200:
+                return response.json()
+        except Exception as e:
+            audit_logger.log_event("GATEWAY_ERROR", f"Chat request failed: {e}")
+        return {"thought": "Failed to communicate with Gateway", "actions": [], "status": "error"}
+    
+    def get_queue_status(self) -> dict:
+        """Get the current Lane Queue status."""
+        try:
+            response = requests.get(f"{self.base_url}/queue/status", timeout=5)
+            if response.status_code == 200:
+                return response.json()
+        except:
+            pass
+        return {"queue_size": 0, "write_pending": False, "current_task": None}
+    
+    def consolidate_memory(self) -> str:
+        """Trigger memory consolidation on the Gateway."""
+        try:
+            response = requests.post(f"{self.base_url}/memory/consolidate", timeout=30)
+            if response.status_code == 200:
+                return response.json().get("result", "Memory consolidated")
+        except Exception as e:
+            return f"Failed: {e}"
+        return "Failed to consolidate memory"
+
+
+class GatewayWorker(QThread):
+    """Worker thread for Gateway communication."""
+    finished = pyqtSignal(dict)
+    error = pyqtSignal(str)
+    stream_signal = pyqtSignal(str)
+    
+    def __init__(self, gateway_client: GatewayClient, query: str):
+        super().__init__()
+        self.gateway = gateway_client
+        self.query = query
+    
+    def run(self):
+        try:
+            # Stream a "thinking" message
+            self.stream_signal.emit("Connecting to Gateway...")
+            
+            # Send query to gateway
+            result = self.gateway.send_query(self.query)
+            
+            # Stream the thought
+            self.stream_signal.emit(f"\n{result.get('thought', '')}")
+            
+            self.finished.emit(result)
+        except Exception as e:
+            self.error.emit(str(e))
+
+
+# ============================================================================
+# Original Async Worker Thread (for standalone mode)
+# ============================================================================
+
 class AIWorker(QThread):
     finished = pyqtSignal(dict)
     error = pyqtSignal(str)
@@ -514,14 +624,52 @@ class SentinelOverlay(QWidget):
         self.center_on_screen()
 
     def init_backend(self):
+        """
+        Initialize backend - supports two modes:
+        1. Gateway Mode: Connect to sentinel_gateway.py server (distributed)
+        2. Standalone Mode: Direct local execution (legacy)
+        
+        Tries Gateway first, falls back to Standalone if unavailable.
+        """
+        self.gateway_mode = False
+        self.gateway_client = None
+        self.orchestrator = None
+        self.validator = None
+        self.toolkit = None
+        self.is_admin = False
+        
+        # Try Gateway mode first
         try:
-            self.orchestrator = OrchestratorAgent()
-            self.validator = SecurityValidator()
-            self.toolkit = Toolkit(self.validator)
-            self.is_admin = self.toolkit.is_admin()
+            self.gateway_client = GatewayClient()
+            if self.gateway_client.is_available():
+                session_id = self.gateway_client.start_session()
+                if session_id:
+                    self.gateway_mode = True
+                    audit_logger.log_event("MODE", f"Gateway mode active, session: {session_id}")
+                    # In gateway mode, we don't need local admin check
+                    self.is_admin = False
+                    return
         except Exception as e:
-            QMessageBox.critical(self, "Startup Error", f"Backend Init Failed: {e}")
+            audit_logger.log_event("GATEWAY_FALLBACK", f"Gateway unavailable: {e}")
+        
+        # Fallback to Standalone mode
+        if STANDALONE_AVAILABLE:
+            try:
+                self.orchestrator = OrchestratorAgent()
+                self.validator = SecurityValidator()
+                self.toolkit = Toolkit(self.validator)
+                self.is_admin = self.toolkit.is_admin()
+                audit_logger.log_event("MODE", "Standalone mode active")
+            except Exception as e:
+                QMessageBox.critical(self, "Startup Error", f"Backend Init Failed: {e}")
+                sys.exit(1)
+        else:
+            QMessageBox.critical(self, "Startup Error", 
+                "No backend available!\n\n"
+                "Either start the Gateway server (python sentinel_gateway.py)\n"
+                "or ensure orchestrator_agent.py and executor_agent.py are present.")
             sys.exit(1)
+
 
     def init_tray(self):
         """Initialize system tray icon."""
@@ -965,7 +1113,10 @@ class SentinelOverlay(QWidget):
             return
             
         if query.lower() == "/admin":
-            self.request_admin()
+            if not self.gateway_mode:
+                self.request_admin()
+            else:
+                self.show_toast("Admin mode not available in Gateway mode")
             self.input_field.clear()
             return
 
@@ -982,7 +1133,9 @@ class SentinelOverlay(QWidget):
         
         self.output_container.setVisible(True)
         self.output_browser.clear()
-        self.output_browser.setHtml(f"<span style='color: #888;'><i>Thinking about: {query}...</i></span><br><br>")
+        
+        mode_label = "[Gateway]" if self.gateway_mode else "[Local]"
+        self.output_browser.setHtml(f"<span style='color: #888;'><i>{mode_label} Thinking about: {query}...</i></span><br><br>")
         
         self.progress.setRange(0, 0)
         self.progress.setStyleSheet("QProgressBar { border: none; background: #333; } QProgressBar::chunk { background: #47C9FF; }")
@@ -990,7 +1143,12 @@ class SentinelOverlay(QWidget):
         
         self.adjust_height_to_content()
 
-        self.worker = AIWorker(self.orchestrator, query, self.conversation_history)
+        # Use appropriate worker based on mode
+        if self.gateway_mode:
+            self.worker = GatewayWorker(self.gateway_client, query)
+        else:
+            self.worker = AIWorker(self.orchestrator, query, self.conversation_history)
+        
         self.worker.stream_signal.connect(self.handle_thinking_stream)
         self.worker.finished.connect(self.handle_plan)
         self.worker.error.connect(self.handle_error)
