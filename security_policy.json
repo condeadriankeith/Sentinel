@@ -1,0 +1,50 @@
+{
+  "allowed_commands": [
+    "*"
+  ],
+  "allowed_write_paths": [
+    "C:/*",
+    "C:\\*"
+  ],
+  "protected_paths": [
+    "C:/Windows/*",
+    "C:/Program Files/*"
+  ],
+  "denied_keywords": [
+    "format",
+    "del /s",
+    "rm -rf"
+  ],
+  "risk_levels": {
+    "CRITICAL": [
+      "delete",
+      "modify_system",
+      "execute_unknown"
+    ],
+    "MODERATE": [
+      "write_file",
+      "net_access"
+    ],
+    "SAFE": [
+      "read_file",
+      "sys_query",
+      "list_dir"
+    ]
+  },
+  "high_risk_commands": [
+    "net user",
+    "net group",
+    "net localgroup",
+    "sc config",
+    "sc delete",
+    "reg add",
+    "reg delete",
+    "taskkill",
+    "powershell",
+    "cmd"
+  ],
+  "auto_confirm_actions": [
+    "sys_query",
+    "file_read"
+  ]
+}
