@@ -10,7 +10,7 @@ import threading
 import uuid
 import shlex as shlex_module
 from dataclasses import dataclass, field
-from typing import Optional, Callable, Any, Dict
+from typing import Optional, Callable, Any, Dict, List
 from enum import Enum
 from audit_logger import audit_logger
 from undo_manager import undo_manager
@@ -22,11 +22,14 @@ class ShellSession:
     """
     def __init__(self):
         self._process = None
+        self._stdout_queue = queue.Queue()
+        self._running = True
         self._start_process()
 
     def _start_process(self):
         """Starts the persistent PowerShell process."""
         try:
+            self._running = True
             # -NoExit keeps the shell open
             # -Command - tells PowerShell to read commands from stdin
             self._process = subprocess.Popen(
@@ -39,10 +42,27 @@ class ShellSession:
                 encoding='utf-8',
                 errors='replace'
             )
+            
+            # Start background thread to read stdout
+            self._reader_thread = threading.Thread(target=self._read_stdout, daemon=True, name="ShellReader")
+            self._reader_thread.start()
+            
             audit_logger.log_event("SHELL_START", "Persistent shell session started.")
         except Exception as e:
             audit_logger.log_event("SHELL_ERROR", f"Failed to start shell: {e}")
             raise
+
+    def _read_stdout(self):
+        """Background thread to read lines from PowerShell stdout and put them in a queue."""
+        while self._running and self._process:
+            try:
+                line = self._process.stdout.readline()
+                if line:
+                    self._stdout_queue.put(line)
+                elif self._process.poll() is not None:
+                    break
+            except Exception:
+                break
 
     def execute(self, command: str, timeout: float = 60.0) -> str:
         """
@@ -51,6 +71,13 @@ class ShellSession:
         """
         if not self._process or self._process.poll() is not None:
             self._start_process()
+
+        # Clear the queue of any stale output
+        while not self._stdout_queue.empty():
+            try:
+                self._stdout_queue.get_nowait()
+            except queue.Empty:
+                break
 
         # Generate a unique end-of-command marker
         marker = f"END_OF_CMD_{uuid.uuid4().hex}"
@@ -70,19 +97,22 @@ class ShellSession:
                 # Check for timeout
                 if time.time() - start_time > timeout:
                     # Timeouts are tricky with persistent shells. 
-                    # We might need to kill the shell if it hangs.
+                    # We need to kill the shell if it hangs.
                     self.restart()
-                    return "Error: Command timed out. Shell restarted."
+                    return "".join(output) + f"\nError: Command timed out after {timeout}s. Shell restarted."
                 
-                line = self._process.stdout.readline()
-                if not line and self._process.poll() is not None:
-                    return "Error: Shell process terminated unexpectedly."
-                
-                if line:
+                try:
+                    # Non-blocking read from queue with small timeout
+                    line = self._stdout_queue.get(timeout=0.1)
                     stripped = line.strip()
                     if stripped == marker:
                         break
                     output.append(line)
+                except queue.Empty:
+                    # Check if process died
+                    if self._process.poll() is not None:
+                        return "".join(output) + "\nError: Shell process terminated unexpectedly."
+                    continue
                     
             return "".join(output)
             
@@ -97,195 +127,269 @@ class ShellSession:
 
     def close(self):
         """Terminates the shell process."""
+        self._running = False
         if self._process:
             try:
                 self._process.terminate()
                 self._process.wait(timeout=2)
             except:
-                self._process.kill()
+                try:
+                    self._process.kill()
+                except:
+                    pass
             self._process = None
 
 
 
 
-class TaskType(Enum):
-    """Types of tasks for the Lane Queue."""
-    READ = "read"
-    WRITE = "write"
-    COMMAND = "command"
+class LaneType(Enum):
+    """Specialized lanes for parallel execution."""
+    SYSTEM = "system"   # High priority, low latency
+    IO = "io"           # File ops, network
+    COMPUTE = "compute" # Heavy processing
+    VISION = "vision"   # Screenshot, window list, browser
+    UI = "ui"           # Typing, clicking
 
+class TaskStatus(Enum):
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    SKIPPED = "skipped"
 
 @dataclass
 class LaneTask:
-    """A task to be executed in the Lane Queue."""
+    """A task to be executed in the Adaptive Grid."""
     task_id: str
-    task_type: TaskType
     action: Dict[str, Any]
+    lane: LaneType
+    depends_on: List[str] = field(default_factory=list)
+    on_failure: str = "abort" # abort, retry, continue
     callback: Optional[Callable] = None
+    on_task_complete: Optional[Callable] = None # New field
     result: Optional[str] = None
+    status: TaskStatus = TaskStatus.PENDING
     completed: threading.Event = field(default_factory=threading.Event)
+    error: Optional[str] = None
 
+class LockManager:
+    """Manages shared resource locks to prevent race conditions in parallel execution."""
+    def __init__(self):
+        self._locks: Dict[str, threading.Lock] = {}
+        self._global_lock = threading.Lock()
 
-class LaneQueue:
+    def get_lock(self, resource_id: str) -> threading.Lock:
+        with self._global_lock:
+            if resource_id not in self._locks:
+                self._locks[resource_id] = threading.Lock()
+            return self._locks[resource_id]
+
+class AdaptiveGridExecutor:
     """
-    Strict FIFO queue for serialized tool execution.
-    Implements the "Lane" pattern to prevent race conditions.
-    
-    Key constraints:
-    - All tasks executed serially (one at a time)
-    - Write operations block subsequent reads until complete
-    - Provides task_id for tracking and status queries
+    Dynamic multi-lane executor for Project Sentinel.
+    Supports parallel task execution with DAG dependency resolution.
     """
-    
     def __init__(self, toolkit: 'Toolkit' = None):
-        self._queue: queue.Queue[LaneTask] = queue.Queue()
-        self._lock = threading.Lock()
-        self._write_pending = False
-        self._current_task: Optional[LaneTask] = None
         self._toolkit = toolkit
+        self._lock_manager = LockManager()
+        self._tasks: Dict[str, LaneTask] = {}
+        self._queues: Dict[LaneType, queue.Queue] = {
+            lane: queue.Queue() for lane in LaneType
+        }
         self._running = True
-        self._worker_thread = threading.Thread(target=self._worker, daemon=True, name="LaneWorker")
-        self._worker_thread.start()
+        self._task_lock = threading.Lock()
+        self._workers: List[threading.Thread] = []
         
+        # Start workers for each lane
+        for lane in LaneType:
+            worker = threading.Thread(
+                target=self._lane_worker, 
+                args=(lane,), 
+                daemon=True, 
+                name=f"LaneWorker-{lane.value}"
+            )
+            worker.start()
+            self._workers.append(worker)
+            
+        # Start the scheduler thread
+        self._scheduler_thread = threading.Thread(
+            target=self._scheduler, 
+            daemon=True, 
+            name="GridScheduler"
+        )
+        self._scheduler_thread.start()
+        
+        audit_logger.log_event("GRID_STARTUP", f"Adaptive Grid initialized with {len(LaneType)} lanes.")
+
     def set_toolkit(self, toolkit: 'Toolkit'):
-        """Set the toolkit after initialization (for circular dependency)."""
         self._toolkit = toolkit
-    
-    def enqueue(self, action: dict, callback: Callable = None) -> str:
-        """
-        Add a task to the queue.
-        
-        Args:
-            action: The action dict to execute
-            callback: Optional callback for streaming output
-            
-        Returns:
-            task_id: Unique identifier for tracking this task
-        """
-        task_id = str(uuid.uuid4())[:8]
-        
-        # Determine task type
-        action_type = action.get("type", "")
-        if action_type in ["file_write"]:
-            task_type = TaskType.WRITE
-        elif action_type in ["file_read", "sys_query"]:
-            task_type = TaskType.READ
-        else:
-            task_type = TaskType.COMMAND
-            
-        task = LaneTask(
-            task_id=task_id,
-            task_type=task_type,
-            action=action,
-            callback=callback
-        )
-        
-        with self._lock:
-            if task_type == TaskType.WRITE:
-                self._write_pending = True
+
+    def _get_lane_for_action(self, action_type: str) -> LaneType:
+        """Dynamic routing logic to assign actions to lanes."""
+        if action_type in ["sys_query", "wait"]:
+            return LaneType.SYSTEM
+        elif action_type in ["file_read", "file_write", "command"]:
+            return LaneType.IO
+        elif action_type in ["vision"]:
+            return LaneType.VISION
+        elif action_type in ["ui_control", "app_control"]:
+            return LaneType.UI
+        elif action_type in ["browser"]:
+            return LaneType.VISION # Browser is heavy on vision/UI
+        return LaneType.COMPUTE
+
+    def submit_plan(self, actions: List[Dict[str, Any]], callback: Callable = None, on_task_complete: Callable = None) -> List[str]:
+        """Submits a list of actions (a DAG) to the grid."""
+        task_ids = []
+        with self._task_lock:
+            for action in actions:
+                # Use provided task_id or generate one
+                tid = action.get("task_id") or str(uuid.uuid4())[:8]
                 
-        self._queue.put(task)
-        audit_logger.log_event("LANE_ENQUEUE", f"Task {task_id} ({task_type.value}) added to queue")
-        
-        return task_id
-    
-    def enqueue_and_wait(self, action: dict, callback: Callable = None, timeout: float = 30.0) -> str:
-        """
-        Add a task to the queue and wait for completion.
-        
-        Args:
-            action: The action dict to execute
-            callback: Optional callback for streaming output
-            timeout: Maximum time to wait (seconds)
-            
-        Returns:
-            Result string from the executed action
-        """
-        task_id = str(uuid.uuid4())[:8]
-        
-        action_type = action.get("type", "")
-        if action_type in ["file_write"]:
-            task_type = TaskType.WRITE
-        elif action_type in ["file_read", "sys_query"]:
-            task_type = TaskType.READ
-        else:
-            task_type = TaskType.COMMAND
-            
-        task = LaneTask(
-            task_id=task_id,
-            task_type=task_type,
-            action=action,
-            callback=callback
-        )
-        
-        with self._lock:
-            if task_type == TaskType.WRITE:
-                self._write_pending = True
+                # Allow overriding the lane in the action, otherwise use dynamic routing
+                lane_override = action.get("lane")
+                if lane_override and isinstance(lane_override, str):
+                    try:
+                        lane = LaneType(lane_override.lower())
+                    except ValueError:
+                        lane = self._get_lane_for_action(action.get("type", ""))
+                else:
+                    lane = self._get_lane_for_action(action.get("type", ""))
                 
-        self._queue.put(task)
-        audit_logger.log_event("LANE_ENQUEUE", f"Task {task_id} ({task_type.value}) added to queue (blocking)")
+                task = LaneTask(
+                    task_id=tid,
+                    action=action,
+                    lane=lane,
+                    depends_on=action.get("depends_on", []),
+                    on_failure=action.get("on_failure", "abort"),
+                    callback=callback
+                )
+                task.on_task_complete = on_task_complete # Store completion callback
+                self._tasks[tid] = task
+                task_ids.append(tid)
+                audit_logger.log_event("TASK_SUBMITTED", f"Task {tid} ({lane.value}) added to grid. Depends on: {task.depends_on}")
         
-        # Wait for completion
-        if task.completed.wait(timeout=timeout):
-            return task.result or "Task completed"
-        else:
-            return f"Error: Task {task_id} timed out after {timeout}s"
-    
-    def get_queue_status(self) -> dict:
-        """Get current queue status."""
-        with self._lock:
-            return {
-                "queue_size": self._queue.qsize(),
-                "write_pending": self._write_pending,
-                "current_task": self._current_task.task_id if self._current_task else None
-            }
-    
-    def _worker(self):
-        """Background worker that processes tasks serially."""
+        return task_ids
+
+    def _scheduler(self):
+        """Monitors pending tasks and dispatches them to lanes when dependencies are met."""
         while self._running:
             try:
-                # Block until a task is available (with timeout for clean shutdown)
+                tasks_to_dispatch = []
+                with self._task_lock:
+                    for tid, task in self._tasks.items():
+                        if task.status == TaskStatus.PENDING:
+                            # Check dependencies
+                            deps_met = True
+                            for dep_id in task.depends_on:
+                                dep_task = self._tasks.get(dep_id)
+                                if not dep_task or dep_task.status != TaskStatus.COMPLETED:
+                                    deps_met = False
+                                    # If a dependency failed and we should abort
+                                    if dep_task and dep_task.status == TaskStatus.FAILED:
+                                        if task.on_failure == "abort":
+                                            task.status = TaskStatus.SKIPPED
+                                            task.completed.set()
+                                            audit_logger.log_event("TASK_SKIPPED", f"Task {tid} skipped due to dependency failure ({dep_id})")
+                                    break
+                            
+                            if deps_met:
+                                tasks_to_dispatch.append(task)
+
+                for task in tasks_to_dispatch:
+                    with self._task_lock:
+                        task.status = TaskStatus.RUNNING
+                    self._queues[task.lane].put(task)
+                    
+                time.sleep(0.1) # Prevent busy waiting
+            except Exception as e:
+                audit_logger.log_event("SCHEDULER_ERROR", str(e))
+                time.sleep(1)
+
+    def _lane_worker(self, lane: LaneType):
+        """Worker thread for a specific lane."""
+        while self._running:
+            try:
+                task = self._queues[lane].get(timeout=1.0)
+                
+                audit_logger.log_event("LANE_EXECUTE", f"[{lane.value}] Executing task {task.task_id}")
+                
+                # Resource Locking (simplified: lock by file path if applicable)
+                resource_id = None
+                action_type = task.action.get("type")
+                if action_type in ["file_read", "file_write"]:
+                    resource_id = task.action.get("params", {}).get("path") or task.action.get("params", {}).get("filepath")
+                
+                lock = self._lock_manager.get_lock(resource_id) if resource_id else None
+                
                 try:
-                    task = self._queue.get(timeout=1.0)
-                except queue.Empty:
-                    continue
-                
-                with self._lock:
-                    self._current_task = task
-                
-                audit_logger.log_event("LANE_EXECUTE", f"Executing task {task.task_id}")
-                
-                try:
+                    if lock: lock.acquire()
+                    
                     if self._toolkit:
                         result = self._toolkit.execute_action(task.action, task.callback)
                         task.result = result
+                        task.status = TaskStatus.COMPLETED
                     else:
                         task.result = "Error: Toolkit not configured"
+                        task.status = TaskStatus.FAILED
                 except Exception as e:
                     task.result = f"Error: {str(e)}"
-                    audit_logger.log_event("LANE_ERROR", f"Task {task.task_id} failed: {e}")
+                    task.error = str(e)
+                    task.status = TaskStatus.FAILED
+                    audit_logger.log_event("TASK_ERROR", f"Task {task.task_id} failed: {e}")
+                finally:
+                    if lock: lock.release()
+                    task.completed.set()
+                    
+                    # Notify completion
+                    if task.on_task_complete:
+                        try:
+                            task.on_task_complete(task.task_id, task.status, task.result, task.error)
+                        except Exception as e:
+                            audit_logger.log_event("CALLBACK_ERROR", f"Error in on_task_complete: {e}")
+                            
+                    self._queues[lane].task_done()
+                    audit_logger.log_event("TASK_COMPLETE", f"Task {task.task_id} completed with status: {task.status.value}")
                 
-                with self._lock:
-                    # Clear write pending flag if this was a write
-                    if task.task_type == TaskType.WRITE:
-                        self._write_pending = False
-                    self._current_task = None
-                
-                # Signal completion
-                task.completed.set()
-                self._queue.task_done()
-                
-                audit_logger.log_event("LANE_COMPLETE", f"Task {task.task_id} completed")
-                
+            except queue.Empty:
+                continue
             except Exception as e:
-                audit_logger.log_event("LANE_WORKER_ERROR", str(e))
-    
+                audit_logger.log_event("LANE_WORKER_ERROR", f"[{lane.value}] {e}")
+
+    def wait_for_tasks(self, task_ids: List[str], timeout: float = 60.0) -> Dict[str, Any]:
+        """Waits for a set of tasks to complete and returns their results."""
+        results = {}
+        start_time = time.time()
+        
+        for tid in task_ids:
+            task = self._tasks.get(tid)
+            if not task:
+                results[tid] = {"status": "not_found"}
+                continue
+                
+            remaining = max(0, timeout - (time.time() - start_time))
+            if task.completed.wait(timeout=remaining):
+                results[tid] = {
+                    "status": task.status.value,
+                    "result": task.result,
+                    "error": task.error
+                }
+            else:
+                results[tid] = {"status": "timeout"}
+                
+        return results
+
     def shutdown(self):
-        """Gracefully shutdown the worker thread."""
         self._running = False
-        self._worker_thread.join(timeout=5.0)
+        for worker in self._workers:
+            worker.join(timeout=1.0)
+        self._scheduler_thread.join(timeout=1.0)
 
-
+class TaskType(Enum):
+    """Legacy - for backward compatibility if needed."""
+    READ = "read"
+    WRITE = "write"
+    COMMAND = "command"
 
 class SecurityValidator:
 
@@ -301,6 +405,14 @@ class SecurityValidator:
     def __init__(self, policy_path: str = 'security_policy.json'):
         self.policy = self._load_policy(policy_path)
         self.granted_paths = set() # Dynamic runtime permissions
+        self._is_admin = self._check_admin_status()
+
+    def _check_admin_status(self) -> bool:
+        import ctypes
+        try:
+            return ctypes.windll.shell32.IsUserAnAdmin() != 0
+        except:
+            return False
 
     def grant_permission(self, path: str):
         """Grants runtime permission for a specific path."""
@@ -328,7 +440,7 @@ class SecurityValidator:
         # 2. Action-Specific Checks
         if action_type == "command":
             cmd = params.get("command", "")
-            return self._validate_command(cmd)
+            return self._validate_command(cmd, admin_mode=self._is_admin)
 
         elif action_type == "file_write":
             filepath = params.get("filepath") or params.get("path", "")
@@ -353,6 +465,16 @@ class SecurityValidator:
 
         elif action_type == "ui_control":
              return {"allowed": True, "risk": "MODERATE", "reason": "UI control allowed"}
+
+        elif action_type == "wait":
+             return {"allowed": True, "risk": "SAFE", "reason": "Wait operation allowed"}
+
+        # Check for tools in registry
+        from tool_registry import tool_registry
+        tool = tool_registry.get(action_type)
+        if tool:
+            risk = tool.risk_level
+            return {"allowed": True, "risk": risk, "reason": f"Tool '{action_type}' from registry"}
 
         return {"allowed": False, "risk": "UNKNOWN", "reason": f"Unknown action type: {action_type}"}
 
@@ -536,6 +658,8 @@ class Toolkit:
             if action_type == "command":
                 # Use persistent shell for commands
                 cmd = params.get("command")
+                if params.get("run_as_admin", False):
+                    return self.execute_admin_command(cmd)
                 return self.shell.execute(cmd)
             elif action_type == "file_read":
                 return self.read_file(params.get("filepath") or params.get("path"))
@@ -560,6 +684,12 @@ class Toolkit:
                     return self.capture_screen(params.get("region"), params.get("save_path"))
                 elif sub_action == "list_windows":
                     return self.list_windows()
+                elif sub_action == "get_active":
+                    return self.get_active_window()
+                elif sub_action == "wait_for_window":
+                    title_query = params.get("title")
+                    timeout = params.get("timeout", 10)
+                    return self.wait_for_window(title_query, timeout)
                 else:
                     return f"Error: Unknown vision action '{sub_action}'"
             elif action_type == "browser":
@@ -599,7 +729,21 @@ class Toolkit:
                     return self.ui_scroll(params.get("clicks", 3))
                 else:
                     return f"Error: Unknown ui_control action '{sub_action}'"
+            elif action_type == "wait":
+                seconds = params.get("seconds", 1)
+                time.sleep(float(seconds))
+                return f"Waited for {seconds} seconds."
             else:
+                # Fallback to Tool Registry
+                from tool_registry import tool_registry
+                tool = tool_registry.get(action_type)
+                if tool:
+                    result = tool.execute(params, output_callback)
+                    if result.success:
+                        return result.output
+                    else:
+                        return f"Error: {result.error}"
+                
                 return f"Error: Unknown action type '{action_type}'"
         except Exception as e:
             audit_logger.log_event("EXECUTION_ERROR", str(e))
@@ -666,6 +810,32 @@ class Toolkit:
             return "Error: Command timed out."
         except Exception as e:
             return f"Error executing command: {str(e)}"
+
+    def execute_admin_command(self, command: str) -> str:
+        """Executes a command with administrator privileges."""
+        import ctypes
+        import sys
+        
+        if self.is_admin():
+            # Already admin, just run it in the shell
+            return self.shell.execute(command)
+            
+        try:
+            # Use ShellExecuteW to run as admin
+            # We use powershell to run the command and then exit
+            # Note: This is NOT persistent like the main shell
+            python_exe = sys.executable
+            # Wrap command to stay open if needed or just execute
+            # For simplicity, we'll run it and capture output is hard from ShellExecute
+            # So we'll use a temporary file to capture output if possible, 
+            # but for now let's just trigger it.
+            
+            # Better way: Start-Process with -Verb RunAs in PowerShell
+            admin_cmd = f"Start-Process powershell -ArgumentList '-NoProfile -Command {command}' -Verb RunAs"
+            self.shell.execute(admin_cmd)
+            return "Triggered Admin command. UAC prompt may have appeared. Output cannot be captured directly for security reasons."
+        except Exception as e:
+            return f"Error executing admin command: {str(e)}"
 
     def read_file(self, filepath: str) -> str:
         if not os.path.exists(filepath):
@@ -785,7 +955,7 @@ class Toolkit:
             # 3. Wait for new window and focus
             if existing_windows is not None:
                 import time
-                for _ in range(10): # Wait up to 5 seconds
+                for _ in range(20): # Wait up to 10 seconds
                     time.sleep(0.5)
                     current_windows = gw.getAllWindows()
                     new_windows = [w for w in current_windows if w._hWnd not in existing_windows and w.visible and w.title]
@@ -793,6 +963,8 @@ class Toolkit:
                     if new_windows:
                         target = new_windows[0]
                         try:
+                            # Additional small delay to let the app initialize its UI
+                            time.sleep(0.5)
                             target.activate()
                             audit_logger.log_event("LAUNCH_FOCUS", f"Focused new window: {target.title}")
                             return f"Launched {app_name} and focused window '{target.title}'."
@@ -803,7 +975,7 @@ class Toolkit:
                             return f"Launched {app_name}, found '{target.title}' but failed to focus: {e}"
             else:
                 import time
-                time.sleep(2) # Dumb wait if no pygetwindow
+                time.sleep(3) # Dumb wait if no pygetwindow (increased from 2s)
 
             return f"Launched {app_name} successfully (window focus not verified)."
 
@@ -963,6 +1135,40 @@ class Toolkit:
             return f"Error: Missing dependency. Run 'pip install pygetwindow'. Details: {e}"
         except Exception as e:
             return f"Error getting active window: {str(e)}"
+
+    def wait_for_window(self, title_query: str, timeout: int = 10) -> str:
+        """
+        Polls until a window containing title_query appears.
+        
+        Args:
+            title_query: Partial title to look for
+            timeout: Max seconds to wait
+        """
+        if not title_query:
+            return "Error: No window title provided to wait for."
+            
+        try:
+            import pygetwindow as gw
+            import time
+            
+            start_time = time.time()
+            while time.time() - start_time < timeout:
+                windows = gw.getAllWindows()
+                for w in windows:
+                    if title_query.lower() in w.title.lower() and w.visible:
+                        try:
+                            w.activate()
+                            return f"Success: Window '{w.title}' found and focused."
+                        except Exception:
+                            return f"Success: Window '{w.title}' found but could not be focused."
+                time.sleep(0.5)
+            
+            return f"Timeout: Window containing '{title_query}' did not appear after {timeout} seconds."
+            
+        except ImportError:
+            return "Error: pygetwindow not installed."
+        except Exception as e:
+            return f"Error during window wait: {str(e)}"
 
     # ========== UI Control Methods (pyautogui) ==========
     

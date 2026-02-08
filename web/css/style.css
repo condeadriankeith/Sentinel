@@ -470,6 +470,38 @@ textarea::placeholder {
     background: #e5e7eb;
 }
 
+/* --- Thinking Indicator --- */
+.thinking-indicator {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 1rem 2rem;
+    color: var(--text-secondary);
+    font-size: 0.9rem;
+    transition: opacity 0.3s ease;
+}
+
+.thinking-indicator.hidden {
+    display: none;
+    opacity: 0;
+}
+
+.thinking-dot {
+    width: 6px;
+    height: 6px;
+    background-color: var(--text-tertiary);
+    border-radius: 50%;
+    animation: thinkingBounce 1.4s infinite ease-in-out both;
+}
+
+.thinking-dot:nth-child(1) { animation-delay: -0.32s; }
+.thinking-dot:nth-child(2) { animation-delay: -0.16s; }
+
+@keyframes thinkingBounce {
+    0%, 80%, 100% { transform: scale(0); }
+    40% { transform: scale(1); }
+}
+
 /* Animations */
 @keyframes fadeIn {
     from {

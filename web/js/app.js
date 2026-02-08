@@ -25,7 +25,8 @@ const elements = {
     planDetails: document.getElementById('modal-actions'), // NOTE: mapped to actions container/body for now, need logic check
     planThought: document.getElementById('modal-thought'),
     rejectBtn: document.getElementById('cancel-plan'), // Updated ID
-    approveBtn: document.getElementById('execute-plan') // Updated ID
+    approveBtn: document.getElementById('execute-plan'), // Updated ID
+    thinkingIndicator: document.getElementById('thinking-indicator')
 };
 
 // Initialize Mermaid
@@ -149,6 +150,11 @@ function sendMessage() {
 // --- Plan Review Logic ---
 function handlePlanReview(plan, thought) {
     state.pendingPlan = plan;
+
+    // Show response if available
+    if (plan.response) {
+        appendMessage('assistant', plan.response);
+    }
 
     // Format plan for display
     if (elements.planThought) elements.planThought.innerHTML = marked.parse(thought || "No thought process provided.");
@@ -288,14 +294,34 @@ function appendToolLog(action, status) {
 
 function appendToolResult(action, result) {
     const msgDiv = document.createElement('div');
-    msgDiv.className = `message tool`;
-    msgDiv.style.opacity = "0.7";
+    msgDiv.className = `message tool-result`;
+    
+    // Create inner content wrapper
+    const contentDiv = document.createElement('div');
+    contentDiv.className = 'message-content markdown-body';
+    msgDiv.appendChild(contentDiv);
 
     let displayResult = result;
-    if (typeof result === 'object') displayResult = JSON.stringify(result);
-    if (displayResult.length > 300) displayResult = displayResult.slice(0, 300) + "...";
+    if (typeof result === 'object') {
+        displayResult = "```json\n" + JSON.stringify(result, null, 2) + "\n```";
+    } else if (typeof result === 'string') {
+        // Check if it's an image path
+        const isImage = /\.(png|jpg|jpeg|gif|webp)$/i.test(result) && (result.includes('/') || result.includes('\\'));
+        if (isImage) {
+            // For local paths, we might need to serve them via the gateway
+            // sentinel_gateway.py should handle /files/ path
+            const filename = result.split(/[\\/]/).pop();
+            displayResult = `![Screenshot](/files/${filename})`;
+        } else if (result.includes('\n') || result.length > 50) {
+            // If it's long or multi-line, check if it's likely code/output
+            if (!result.startsWith('```')) {
+                displayResult = "```\n" + result + "\n```";
+            }
+        }
+    }
 
-    msgDiv.textContent = `✅ Result: ${displayResult}`;
+    contentDiv.innerHTML = `<div class="result-label">✅ Result:</div>` + marked.parse(displayResult);
+    
     elements.chatContainer.appendChild(msgDiv);
     scrollToBottom();
 }
@@ -310,6 +336,15 @@ function setThinkingState(isThinking) {
             elements.ambientGlow.classList.add('orb-thinking');
         } else {
             elements.ambientGlow.classList.remove('orb-thinking');
+        }
+    }
+    
+    if (elements.thinkingIndicator) {
+        if (isThinking) {
+            elements.thinkingIndicator.classList.remove('hidden');
+            scrollToBottom();
+        } else {
+            elements.thinkingIndicator.classList.add('hidden');
         }
     }
 }

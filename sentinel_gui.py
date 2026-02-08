@@ -1308,9 +1308,13 @@ class SentinelOverlay(QWidget):
             return
 
         thought = plan.get("thought", "Ready to execute.")
+        response = plan.get("response")
         status = plan.get("status", "completed")
         
         self.conversation_history.append({"role": "model", "content": json.dumps(plan)}) 
+
+        if response:
+            self.append_markdown(f"\n{response}\n")
 
         status_color = self.current_theme["colors"]["accent"] if status == "working" else self.current_theme["colors"]["accent_secondary"]
         report = f"\n\n---\n### Plan (<span style='color:{status_color}'>{status}</span>)\n_{thought}_\n\n"
@@ -1399,7 +1403,21 @@ class SentinelOverlay(QWidget):
         
         final_output = "".join(output_log) if output_log else str(res)
         
-        self.append_markdown(f"\n*Result*: {res}\n")
+        # Enhanced Result Rendering
+        result_markdown = f"\n<div style='background-color: {self.current_theme['colors']['surface']}; padding: 10px; border-radius: 5px;'>"
+        result_markdown += f"<span style='color: {self.current_theme['colors']['success']}; font-weight: bold;'>✅ Result:</span>\n"
+        
+        if isinstance(res, str):
+            if "\n" in res or len(res) > 50:
+                result_markdown += f"```\n{res}\n```"
+            else:
+                result_markdown += f" `{res}`"
+        else:
+            result_markdown += f"```json\n{json.dumps(res, indent=2)}\n```"
+        
+        result_markdown += "</div>\n"
+        
+        self.append_markdown(result_markdown)
         self.adjust_height_to_content()
         
         # Add to action history panel

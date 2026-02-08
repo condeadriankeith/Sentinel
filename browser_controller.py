@@ -1,8 +1,10 @@
 """
 Browser Controller for Project Sentinel
-Provides web automation capabilities using Playwright.
+Provides web automation capabilities using the system's default browser.
 """
 import os
+import webbrowser
+import time
 import asyncio
 from typing import Optional, Dict, Any
 from audit_logger import audit_logger
@@ -10,162 +12,58 @@ from audit_logger import audit_logger
 
 class BrowserController:
     """
-    Manages a Playwright browser instance for web automation.
-    Supports navigation, clicking, typing, and page reading.
+    Manages interactions with the system's default browser.
+    Focuses on opening URLs, as full automation (clicking/typing) 
+    requires specific browser drivers.
     """
     
     def __init__(self):
-        self._playwright = None
-        self._browser = None
-        self._context = None
-        self._page = None
-        self._is_initialized = False
+        self._is_initialized = True
     
     async def _ensure_initialized(self):
-        """Lazily initialize Playwright and browser."""
-        if self._is_initialized:
-            return
-        
-        try:
-            from playwright.async_api import async_playwright
-            
-            self._playwright = await async_playwright().start()
-            
-            try:
-                self._browser = await self._playwright.chromium.launch(
-                    headless=False,  # Visible browser for user oversight
-                    args=['--start-maximized']
-                )
-            except Exception as e:
-                if "Executable doesn't exist" in str(e):
-                    audit_logger.log_event("BROWSER_FIX", "Missing browser detected. Installing Chromium...")
-                    print("[Browser] Installing Chromium... (this may take a minute)")
-                    
-                    # Self-healing: Install dependencies
-                    process = await asyncio.create_subprocess_shell(
-                        "playwright install chromium",
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE
-                    )
-                    await process.communicate()
-                    
-                    print("[Browser] Installation complete. Retrying launch...")
-                    self._browser = await self._playwright.chromium.launch(
-                        headless=False,
-                        args=['--start-maximized']
-                    )
-                else:
-                    raise e
-
-            self._context = await self._browser.new_context(
-                viewport={'width': 1920, 'height': 1080}
-            )
-            self._page = await self._context.new_page()
-            self._is_initialized = True
-            audit_logger.log_event("BROWSER_INIT", "Browser initialized successfully")
-            
-        except Exception as e:
-            audit_logger.log_event("BROWSER_ERROR", f"Failed to initialize browser: {e}")
-            raise
+        """No complex initialization needed for default browser."""
+        pass
     
     async def navigate(self, url: str) -> str:
-        """Navigate to a URL."""
-        await self._ensure_initialized()
-        
+        """Open a URL in the system default browser."""
         try:
-            await self._page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            title = await self._page.title()
-            audit_logger.log_event("BROWSER_NAVIGATE", f"Navigated to: {url}")
-            return f"Navigated to: {url}\nPage Title: {title}"
+            # Add protocol if missing
+            if not url.startswith(('http://', 'https://')):
+                url = 'https://' + url
+                
+            webbrowser.open(url)
+            audit_logger.log_event("BROWSER_NAVIGATE", f"Opened in default browser: {url}")
+            return f"Opened {url} in your default browser."
         except Exception as e:
-            return f"Error navigating to {url}: {str(e)}"
+            return f"Error opening {url}: {str(e)}"
     
     async def click(self, selector: str) -> str:
-        """Click an element by selector."""
-        await self._ensure_initialized()
-        
-        try:
-            await self._page.click(selector, timeout=10000)
-            audit_logger.log_event("BROWSER_CLICK", f"Clicked: {selector}")
-            return f"Clicked element: {selector}"
-        except Exception as e:
-            return f"Error clicking {selector}: {str(e)}"
+        """Clicking via default browser is limited without Playwright."""
+        return "Error: Deep automation (clicking/typing) is restricted to Playwright. Default browser only supports navigation."
     
     async def type_text(self, selector: str, text: str) -> str:
-        """Type text into an input field."""
-        await self._ensure_initialized()
-        
-        try:
-            await self._page.fill(selector, text, timeout=10000)
-            audit_logger.log_event("BROWSER_TYPE", f"Typed into: {selector}")
-            return f"Typed '{text[:20]}...' into {selector}"
-        except Exception as e:
-            return f"Error typing into {selector}: {str(e)}"
+        """Typing via default browser is limited without Playwright."""
+        return "Error: Deep automation (clicking/typing) is restricted to Playwright. Default browser only supports navigation."
     
     async def get_text(self, selector: str = "body") -> str:
-        """Get text content from the page or a specific element."""
-        await self._ensure_initialized()
-        
-        try:
-            element = await self._page.query_selector(selector)
-            if element:
-                text = await element.text_content()
-                # Truncate if too long
-                if len(text) > 2000:
-                    text = text[:2000] + "... [truncated]"
-                return text
-            return "Element not found"
-        except Exception as e:
-            return f"Error getting text: {str(e)}"
+        """Reading text via default browser is limited without Playwright."""
+        return "Error: Reading page content is restricted to Playwright. Default browser only supports navigation."
     
     async def get_page_info(self) -> str:
-        """Get current page URL and title."""
-        await self._ensure_initialized()
-        
-        try:
-            url = self._page.url
-            title = await self._page.title()
-            return f"URL: {url}\nTitle: {title}"
-        except Exception as e:
-            return f"Error getting page info: {str(e)}"
+        """Page info via default browser is limited without Playwright."""
+        return "Error: Accessing page metadata is restricted to Playwright. Default browser only supports navigation."
     
     async def screenshot(self, save_path: str = None) -> str:
-        """Take a screenshot of the current page."""
-        await self._ensure_initialized()
-        
-        try:
-            from datetime import datetime
-            
-            if not save_path:
-                sandbox_dir = os.path.join(os.path.dirname(__file__), "Sentinel_Sandbox")
-                os.makedirs(sandbox_dir, exist_ok=True)
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                save_path = os.path.join(sandbox_dir, f"browser_screenshot_{timestamp}.png")
-            
-            await self._page.screenshot(path=save_path, full_page=False)
-            audit_logger.log_event("BROWSER_SCREENSHOT", f"Browser screenshot: {save_path}")
-            return f"Browser screenshot saved to: {save_path}"
-        except Exception as e:
-            return f"Error taking screenshot: {str(e)}"
+        """Taking browser-specific screenshots is limited without Playwright."""
+        return "Error: Browser-specific screenshots are restricted to Playwright. Use 'vision: screenshot' for a full screen capture."
     
     async def execute_script(self, script: str) -> str:
-        """Execute JavaScript on the page."""
-        await self._ensure_initialized()
-        
-        try:
-            result = await self._page.evaluate(script)
-            return f"Script result: {result}"
-        except Exception as e:
-            return f"Error executing script: {str(e)}"
+        """Executing scripts via default browser is limited without Playwright."""
+        return "Error: Script execution is restricted to Playwright. Default browser only supports navigation."
     
     async def close(self):
-        """Close the browser and cleanup."""
-        if self._browser:
-            await self._browser.close()
-        if self._playwright:
-            await self._playwright.stop()
-        self._is_initialized = False
-        audit_logger.log_event("BROWSER_CLOSE", "Browser closed")
+        """Closing the default browser via script is generally not supported across OSs."""
+        return "Note: Closing the default browser is not supported for safety and compatibility reasons."
 
 
 class BrowserToolkit:

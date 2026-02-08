@@ -14,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from orchestrator_agent import OrchestratorAgent
-from executor_agent import SecurityValidator, Toolkit, LaneQueue
+from executor_agent import SecurityValidator, Toolkit, AdaptiveGridExecutor, TaskStatus
 from audit_logger import audit_logger
 
 
@@ -62,7 +62,7 @@ class GatewayState:
         self.orchestrator: Optional[OrchestratorAgent] = None
         self.validator: Optional[SecurityValidator] = None
         self.toolkit: Optional[Toolkit] = None
-        self.lane_queue: Optional[LaneQueue] = None
+        self.executor: Optional[AdaptiveGridExecutor] = None
         self.sessions: Dict[str, dict] = {}
         self.websocket_connections: Dict[str, WebSocket] = {}
         self.pending_approvals: Dict[str, dict] = {} # For plan approval events
@@ -78,8 +78,7 @@ class GatewayState:
             
             self.validator = SecurityValidator()
             self.toolkit = Toolkit(self.validator)
-            self.lane_queue = LaneQueue()
-            self.lane_queue.set_toolkit(self.toolkit)
+            self.executor = AdaptiveGridExecutor(self.toolkit)
             print("[Gateway] Executor Hands initialized.")
 
             # Pre-load the AI Brain bridge (non-blocking) so it's ready for the frontend
@@ -98,8 +97,8 @@ class GatewayState:
     def shutdown(self):
         """Cleanup on shutdown."""
         print("[Gateway] Shutting down...")
-        if self.lane_queue:
-            self.lane_queue.shutdown()
+        if self.executor:
+            self.executor.shutdown()
         # Close browser if open
         if self.toolkit and self.toolkit._browser:
             self.toolkit._browser.close()
@@ -192,6 +191,21 @@ async def serve_css(path: str):
 async def serve_js(path: str):
     return FileResponse(os.path.join(WEB_DIR, "js", path))
 
+@app.get("/files/{path:path}")
+async def serve_file(path: str):
+    """Serve files from the project directory or sandbox."""
+    # Try Sandbox first
+    sandbox_path = os.path.join(os.getcwd(), "Sentinel_Sandbox", path)
+    if os.path.exists(sandbox_path):
+        return FileResponse(sandbox_path)
+    
+    # Try relative to root
+    root_path = os.path.join(os.getcwd(), path)
+    if os.path.exists(root_path):
+        return FileResponse(root_path)
+        
+    raise HTTPException(status_code=404, detail="File not found")
+
 
 @app.post("/session/start", response_model=SessionResponse)
 async def start_session():
@@ -227,9 +241,10 @@ async def process_query(session_id: str, query: str, websocket: WebSocket):
         status = plan.get("status", "completed")
         
         # Send Thought to UI
+        display_content = plan.get("response") if (plan.get("response") and not actions) else thought
         await websocket.send_json({
             "type": "thought", 
-            "content": thought,
+            "content": display_content,
             "session_id": session_id
         })
         
@@ -238,7 +253,7 @@ async def process_query(session_id: str, query: str, websocket: WebSocket):
         session["history"].append({"role": "assistant", "content": thought})
         
         # 2. Plan Review (if needed)
-        plan_data = {"thought": thought, "actions": actions}
+        plan_data = {"thought": thought, "actions": actions, "response": plan.get("response")}
         
         # Check if any action requires confirmation
         needs_confirmation = False
@@ -284,45 +299,55 @@ async def process_query(session_id: str, query: str, websocket: WebSocket):
                 return # Stop execution
 
         # 3. Execution
-        for action in actions:
-             # Validate
-            validation = state.validator.validate(action)
-            if not validation["allowed"]:
-                 await websocket.send_json({
-                    "type": "tool_log",
-                    "action": action,
-                    "status": f"BLOCKED: {validation.get('reason')}"
-                })
-                 continue
+        if not actions:
+            await websocket.send_json({
+                "type": "complete",
+                "session_id": session_id
+            })
+            return
 
-            # Queue
+        print(f"[Gateway] Dispatching {len(actions)} actions to Adaptive Grid...")
+        
+        # Track completion for the main loop
+        completion_event = asyncio.Event()
+        pending_tasks = set()
+        
+        def on_task_finish(tid, status, result, error):
+            # This is called from a worker thread
+            # We need to send the result back via WebSocket
+            # Since websocket.send_json is async, we use the event loop
+            
+            async def notify():
+                # Find the original action for this task
+                action = next((a for a in actions if a.get("task_id") == tid), {"task_id": tid})
+                
+                await websocket.send_json({
+                    "type": "tool_result",
+                    "action": action,
+                    "result": result or error or f"Status: {status.value}"
+                })
+                
+                pending_tasks.discard(tid)
+                if not pending_tasks:
+                    completion_event.set()
+
+            asyncio.run_coroutine_threadsafe(notify(), loop)
+
+        # Initial tool logs for UI
+        for action in actions:
+            tid = action.get("task_id") or "unknown"
+            pending_tasks.add(tid)
             await websocket.send_json({
                 "type": "tool_log",
                 "action": action,
-                "status": "Queued"
+                "status": "Queued (Parallel Grid)"
             })
-            
-            # Enqueue and wait
-            # Note: This is blocking the 'process_query' task, which is fine
-            # We use enqueue_and_wait to get the result synchronously (wrapped in async)
-            
-            print(f"[Executor] Running action: {action.get('type')}")
-            
-            # Use run_in_executor because enqueue_and_wait blocks
-            task_result = await loop.run_in_executor(
-                None, 
-                state.lane_queue.enqueue_and_wait, 
-                action, 
-                None, 
-                60.0 # 60s timeout
-            )
-            
-            # Send Result
-            await websocket.send_json({
-                "type": "tool_result",
-                "action": action,
-                "result": task_result
-            })
+
+        # Submit the plan
+        state.executor.submit_plan(actions, on_task_complete=on_task_finish)
+        
+        # Wait for all tasks to complete
+        await completion_event.wait()
         
         # 4. Completion
         await websocket.send_json({
@@ -369,13 +394,7 @@ async def chat(request: ChatRequest):
     session["history"].append({"role": "assistant", "content": thought})
     
     # Queue actions for execution (if any valid actions)
-    task_ids = []
-    for action in actions:
-        # Validate action first
-        validation = state.validator.validate(action)
-        if validation["allowed"]:
-            task_id = state.lane_queue.enqueue(action)
-            task_ids.append(task_id)
+    task_ids = state.executor.submit_plan(actions)
     
     return ChatResponse(
         task_id=task_ids[0] if task_ids else "none",
@@ -388,10 +407,19 @@ async def chat(request: ChatRequest):
 @app.get("/queue/status", response_model=QueueStatusResponse)
 async def queue_status():
     """Get the current queue status."""
-    if not state.lane_queue:
-        raise HTTPException(status_code=503, detail="Lane Queue not initialized")
+    if not state.executor:
+        raise HTTPException(status_code=503, detail="Executor not initialized")
     
-    status = state.lane_queue.get_queue_status()
+    # Return a simplified status
+    with state.executor._task_lock:
+        pending = [t for t in state.executor._tasks.values() if t.status == TaskStatus.PENDING]
+        running = [t for t in state.executor._tasks.values() if t.status == TaskStatus.RUNNING]
+        
+    status = {
+        "queue_size": len(pending),
+        "write_pending": any(t.action.get("type") == "file_write" for t in running),
+        "current_task": running[0].task_id if running else None
+    }
     return QueueStatusResponse(**status)
 
 

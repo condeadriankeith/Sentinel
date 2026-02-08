@@ -1,9 +1,6 @@
 import sys
 from orchestrator_agent import OrchestratorAgent
-from executor_agent import SecurityValidator, Toolkit
-# Note: In previous step I defined classes SecurityValidator and Toolkit in executor_agent.py directly.
-# Let me fix the import to match what I wrote.
-from executor_agent import SecurityValidator, Toolkit
+from executor_agent import SecurityValidator, Toolkit, AdaptiveGridExecutor
 from audit_logger import audit_logger
 
 def main():
@@ -15,6 +12,7 @@ def main():
         orchestrator = OrchestratorAgent()
         validator = SecurityValidator()
         toolkit = Toolkit(validator)
+        executor = AdaptiveGridExecutor(toolkit)
         
         is_admin_mode = toolkit.is_admin()
         status_msg = "ADMIN MODE" if is_admin_mode else "User Mode (Safe)"
@@ -43,6 +41,7 @@ def main():
             if user_input.lower() in ("exit", "quit"):
                 print("[SENTINEL] Shutting down.")
                 audit_logger.log_event("SYSTEM_SHUTDOWN", "User requested exit.")
+                executor.shutdown()
                 break
 
             audit_logger.log_event("USER_QUERY", user_input)
@@ -57,7 +56,8 @@ def main():
 
             print(f"\n[PLAN] {plan.get('thought')}")
             
-            # 2. Execution (Hands)
+            # 2. Pre-execution Validation & Confirmation
+            actions_to_run = []
             for action in plan.get("actions", []):
                 # Check for confirmation
                 if validator.requires_confirmation(action):
@@ -65,18 +65,42 @@ def main():
                     print(f"           Params: {action.get('params')}")
                     confirm = input("[SENTINEL] Confirm action (y/N): ").strip().lower()
                     if confirm != 'y':
-                        print("[SENTINEL] Action cancelled by user.")
+                        print(f"[SENTINEL] Action {action.get('task_id', 'unnamed')} cancelled by user.")
                         audit_logger.log_event("ACTION_CANCELLED", action)
                         continue
+                actions_to_run.append(action)
+
+            if not actions_to_run:
+                print("[SENTINEL] No actions to execute.")
+                continue
+
+            # 3. Execution (Adaptive Grid)
+            print(f"[SENTINEL] Dispatching {len(actions_to_run)} actions to Adaptive Grid...")
+            task_ids = executor.submit_plan(actions_to_run)
+            
+            # Wait for completion and show results
+            results = executor.wait_for_tasks(task_ids)
+            
+            print("\n[EXECUTION RESULTS]")
+            for tid, res in results.items():
+                status = res.get("status", "unknown")
+                result_val = res.get("result", "")
+                error = res.get("error")
                 
-                # Execute
-                print(f"[EXECUTING] {action['type']}...")
-                result = toolkit.execute_action(action)
-                print(f"[RESULT] {result}")
-                audit_logger.log_event("ACTION_RESULT", {"action": action, "result": result})
+                status_color = "[SUCCESS]" if status == "completed" else f"[{status.upper()}]"
+                print(f"Task {tid}: {status_color}")
+                if result_val:
+                    # Truncate long results for display
+                    display_res = (result_val[:200] + '...') if isinstance(result_val, str) and len(result_val) > 200 else result_val
+                    print(f"  Result: {display_res}")
+                if error:
+                    print(f"  Error: {error}")
+                
+                audit_logger.log_event("TASK_RESULT", {"task_id": tid, "status": status, "result": result_val, "error": error})
 
         except KeyboardInterrupt:
             print("\n[SENTINEL] Interrupted. Exiting.")
+            executor.shutdown()
             break
         except Exception as e:
             print(f"[ERROR] An unexpected error occurred: {e}")
