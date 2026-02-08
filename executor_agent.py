@@ -15,6 +15,98 @@ from enum import Enum
 from audit_logger import audit_logger
 from undo_manager import undo_manager
 
+class ShellSession:
+    """
+    Manages a persistent shell process (PowerShell) for stateful command execution.
+    Allows changing directories and maintaining variables across commands.
+    """
+    def __init__(self):
+        self._process = None
+        self._start_process()
+
+    def _start_process(self):
+        """Starts the persistent PowerShell process."""
+        try:
+            # -NoExit keeps the shell open
+            # -Command - tells PowerShell to read commands from stdin
+            self._process = subprocess.Popen(
+                ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, # Merge stderr into stdout for simplicity
+                text=True,
+                bufsize=1, # Line buffered
+                encoding='utf-8',
+                errors='replace'
+            )
+            audit_logger.log_event("SHELL_START", "Persistent shell session started.")
+        except Exception as e:
+            audit_logger.log_event("SHELL_ERROR", f"Failed to start shell: {e}")
+            raise
+
+    def execute(self, command: str, timeout: float = 60.0) -> str:
+        """
+        Executes a command in the persistent shell and returns the output.
+        Uses a unique delimiter to detect command completion.
+        """
+        if not self._process or self._process.poll() is not None:
+            self._start_process()
+
+        # Generate a unique end-of-command marker
+        marker = f"END_OF_CMD_{uuid.uuid4().hex}"
+        
+        # We wrap the command to ensure we catch errors and print the marker
+        # We use a try/finally block in PowerShell to ensure the marker always prints
+        wrapped_cmd = f"try {{ {command} }} catch {{ Write-Host 'Error: ' $_ }} finally {{ Write-Host '{marker}' }}\n"
+        
+        try:
+            self._process.stdin.write(wrapped_cmd)
+            self._process.stdin.flush()
+            
+            output = []
+            start_time = time.time()
+            
+            while True:
+                # Check for timeout
+                if time.time() - start_time > timeout:
+                    # Timeouts are tricky with persistent shells. 
+                    # We might need to kill the shell if it hangs.
+                    self.restart()
+                    return "Error: Command timed out. Shell restarted."
+                
+                line = self._process.stdout.readline()
+                if not line and self._process.poll() is not None:
+                    return "Error: Shell process terminated unexpectedly."
+                
+                if line:
+                    stripped = line.strip()
+                    if stripped == marker:
+                        break
+                    output.append(line)
+                    
+            return "".join(output)
+            
+        except Exception as e:
+            audit_logger.log_event("SHELL_EXEC_ERROR", f"Error executing '{command}': {e}")
+            return f"Error executing command: {e}"
+
+    def restart(self):
+        """Restarts the shell process."""
+        self.close()
+        self._start_process()
+
+    def close(self):
+        """Terminates the shell process."""
+        if self._process:
+            try:
+                self._process.terminate()
+                self._process.wait(timeout=2)
+            except:
+                self._process.kill()
+            self._process = None
+
+
+
 
 class TaskType(Enum):
     """Types of tasks for the Lane Queue."""
@@ -196,8 +288,7 @@ class LaneQueue:
 
 
 class SecurityValidator:
-    def __init__(self, policy_path: str = 'security_policy.json'):
-        self.policy = self._load_policy(policy_path)
+
 
     def _load_policy(self, path: str) -> dict:
         try:
@@ -206,6 +297,17 @@ class SecurityValidator:
         except FileNotFoundError:
             audit_logger.log_event("SECURITY_ERROR", f"Policy file not found at {path}. Defaulting to lock-down mode.")
             return {"allowed_commands": [], "allowed_write_paths": [], "denied_keywords": [], "auto_confirm_actions": []}
+
+    def __init__(self, policy_path: str = 'security_policy.json'):
+        self.policy = self._load_policy(policy_path)
+        self.granted_paths = set() # Dynamic runtime permissions
+
+    def grant_permission(self, path: str):
+        """Grants runtime permission for a specific path."""
+        abs_path = os.path.abspath(path)
+        self.granted_paths.add(abs_path)
+        audit_logger.log_event("SECURITY_GRANT", f"Runtime permission granted for: {abs_path}")
+
 
     def validate(self, action: dict) -> dict:
         """
@@ -242,6 +344,15 @@ class SecurityValidator:
         
         elif action_type == "app_control":
              return {"allowed": True, "risk": "MODERATE", "reason": "App control allowed but use caution"} # Moderate risk
+
+        elif action_type == "browser":
+             return {"allowed": True, "risk": "MODERATE", "reason": "Browser automation allowed"}
+
+        elif action_type == "vision":
+             return {"allowed": True, "risk": "SAFE", "reason": "Vision features allowed"}
+
+        elif action_type == "ui_control":
+             return {"allowed": True, "risk": "MODERATE", "reason": "UI control allowed"}
 
         return {"allowed": False, "risk": "UNKNOWN", "reason": f"Unknown action type: {action_type}"}
 
@@ -318,6 +429,12 @@ class SecurityValidator:
                 return {"allowed": False, "risk": "CRITICAL", "reason": f"Path is protected: {protected}"}
 
         # 2. Allowed Paths Check (Whitelist)
+        # Check dynamic permissions first
+        for granted in self.granted_paths:
+            # Check if path is within granted path
+            if abs_path.startswith(granted):
+                return {"allowed": True, "risk": "SAFE", "reason": f"Path is dynamically granted: {granted}"}
+
         allowed_paths = self.policy.get("allowed_write_paths", [])
         is_allowed_path = False
         
@@ -390,6 +507,18 @@ class SecurityValidator:
 class Toolkit:
     def __init__(self, security_validator: SecurityValidator):
         self.validator = security_validator
+        self.shell = ShellSession()  # Initialize persistent shell
+        self._browser = None  # Lazy-loaded browser toolkit
+
+    def _get_browser(self):
+        """Lazy-initialize the browser toolkit."""
+        if self._browser is None:
+            try:
+                from browser_controller import BrowserToolkit
+                self._browser = BrowserToolkit()
+            except ImportError:
+                return None
+        return self._browser
 
     def execute_action(self, action: dict, output_callback=None) -> str:
         """
@@ -405,7 +534,9 @@ class Toolkit:
 
         try:
             if action_type == "command":
-                return self.execute_command(params.get("command"), output_callback)
+                # Use persistent shell for commands
+                cmd = params.get("command")
+                return self.shell.execute(cmd)
             elif action_type == "file_read":
                 return self.read_file(params.get("filepath") or params.get("path"))
             elif action_type == "file_write":
@@ -423,13 +554,58 @@ class Toolkit:
                     return self.close_app(app_name)
                 else:
                     return f"Error: Unknown app_control action '{sub_action}'"
+            elif action_type == "vision":
+                sub_action = params.get("action")  # screenshot, list_windows
+                if sub_action == "screenshot":
+                    return self.capture_screen(params.get("region"), params.get("save_path"))
+                elif sub_action == "list_windows":
+                    return self.list_windows()
+                else:
+                    return f"Error: Unknown vision action '{sub_action}'"
+            elif action_type == "browser":
+                browser = self._get_browser()
+                if not browser:
+                    return "Error: Browser not available. Run 'pip install playwright && playwright install chromium'"
+                sub_action = params.get("action")
+                if sub_action == "navigate":
+                    return browser.navigate(params.get("url"))
+                elif sub_action == "click":
+                    return browser.click(params.get("selector"))
+                elif sub_action == "type":
+                    return browser.type_text(params.get("selector"), params.get("text"))
+                elif sub_action == "get_text":
+                    return browser.get_text(params.get("selector", "body"))
+                elif sub_action == "screenshot":
+                    return browser.screenshot(params.get("save_path"))
+                elif sub_action == "page_info":
+                    return browser.get_page_info()
+                elif sub_action == "close":
+                    browser.close()
+                    self._browser = None
+                    return "Browser closed."
+                else:
+                    return f"Error: Unknown browser action '{sub_action}'"
+            elif action_type == "ui_control":
+                sub_action = params.get("action")
+                if sub_action == "type_text":
+                    return self.ui_type_text(params.get("text"), params.get("interval", 0.05))
+                elif sub_action == "hotkey":
+                    return self.ui_hotkey(params.get("keys", []))
+                elif sub_action == "click":
+                    return self.ui_click(params.get("x"), params.get("y"), params.get("button", "left"))
+                elif sub_action == "move":
+                    return self.ui_move(params.get("x"), params.get("y"))
+                elif sub_action == "scroll":
+                    return self.ui_scroll(params.get("clicks", 3))
+                else:
+                    return f"Error: Unknown ui_control action '{sub_action}'"
             else:
                 return f"Error: Unknown action type '{action_type}'"
         except Exception as e:
             audit_logger.log_event("EXECUTION_ERROR", str(e))
             return f"Error during execution: {str(e)}"
 
-    def execute_command(self, command_str: str, output_callback=None) -> str:
+    def execute_command_legacy(self, command_str: str, output_callback=None) -> str:
         # Popen is safer than os.system; shell=True is needed for some built-ins but risky
         # We rely on Validator to screen dangerous patterns.
         
@@ -581,25 +757,56 @@ class Toolkit:
         return "\n".join(info)
 
     def launch_app(self, app_name: str) -> str:
-        """Attempts to launch an application."""
-        # Simple attempt: just try running it as a command
-        # Ideally we'd look up the path, but 'calc', 'notepad', 'explorer' work directly.
+        """Attempts to launch an application and focus its window."""
         try:
-            # We use start command or direct subprocess
-            # shutil.which checks if it's in PATH
+            # 1. Snapshot existing windows
+            try:
+                import pygetwindow as gw
+                existing_windows = set(w._hWnd for w in gw.getAllWindows())
+            except ImportError:
+                existing_windows = None
+                audit_logger.log_event("LAUNCH_WARN", "pygetwindow not found, skipping focus logic")
+
+            # 2. Launch the app
+            launched = False
             if shutil.which(app_name):
                 subprocess.Popen(app_name)
-                return f"Launched {app_name} successfully."
+                launched = True
             else:
-                # Try common Windows apps via 'start' in shell
-                # Note: 'start' is a shell command, so we need shell=True
-                # But subprocess.Popen with shell=True and the app name might work if valid.
                 try:
                     subprocess.Popen(app_name, shell=True)
-                    return f"Attempted to launch {app_name} via shell."
+                    launched = True
                 except Exception:
                     pass
-                return f"Could not find application '{app_name}' in PATH."
+            
+            if not launched:
+                 return f"Could not find application '{app_name}' in PATH."
+
+            # 3. Wait for new window and focus
+            if existing_windows is not None:
+                import time
+                for _ in range(10): # Wait up to 5 seconds
+                    time.sleep(0.5)
+                    current_windows = gw.getAllWindows()
+                    new_windows = [w for w in current_windows if w._hWnd not in existing_windows and w.visible and w.title]
+                    
+                    if new_windows:
+                        target = new_windows[0]
+                        try:
+                            target.activate()
+                            audit_logger.log_event("LAUNCH_FOCUS", f"Focused new window: {target.title}")
+                            return f"Launched {app_name} and focused window '{target.title}'."
+                        except Exception as e:
+                            if "Error code from Windows: 0" in str(e):
+                                audit_logger.log_event("LAUNCH_FOCUS", f"Focused new window (with benign error): {target.title}")
+                                return f"Launched {app_name} and focused window '{target.title}'."
+                            return f"Launched {app_name}, found '{target.title}' but failed to focus: {e}"
+            else:
+                import time
+                time.sleep(2) # Dumb wait if no pygetwindow
+
+            return f"Launched {app_name} successfully (window focus not verified)."
+
         except Exception as e:
             return f"Error launching app: {str(e)}"
 
@@ -655,3 +862,231 @@ class Toolkit:
                 return f"Error: Failed to elevate privileges. Code: {ret}"
         except Exception as e:
             return f"Error requesting Admin access: {str(e)}"
+
+    def capture_screen(self, region: dict = None, save_path: str = None) -> str:
+        """
+        Captures a screenshot of the entire screen or a specific region.
+        
+        Args:
+            region: Optional dict with keys 'left', 'top', 'width', 'height'
+            save_path: Optional path to save the image. If None, saves to Sentinel_Sandbox.
+        
+        Returns:
+            Path to the saved screenshot or error message.
+        """
+        try:
+            import mss
+            from PIL import Image
+            from datetime import datetime
+            
+            with mss.mss() as sct:
+                if region:
+                    # Capture specific region
+                    monitor = {
+                        "left": region.get("left", 0),
+                        "top": region.get("top", 0),
+                        "width": region.get("width", 800),
+                        "height": region.get("height", 600)
+                    }
+                else:
+                    # Capture entire primary monitor
+                    monitor = sct.monitors[1]  # Primary monitor (0 is "all monitors")
+                
+                screenshot = sct.grab(monitor)
+                
+                # Convert to PIL Image
+                img = Image.frombytes("RGB", screenshot.size, screenshot.bgra, "raw", "BGRX")
+                
+                # Determine save path
+                if not save_path:
+                    sandbox_dir = os.path.join(os.path.dirname(__file__), "Sentinel_Sandbox")
+                    os.makedirs(sandbox_dir, exist_ok=True)
+                    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    save_path = os.path.join(sandbox_dir, f"screenshot_{timestamp}.png")
+                
+                img.save(save_path)
+                audit_logger.log_event("VISION_SCREENSHOT", f"Screenshot saved to: {save_path}")
+                return f"Screenshot saved to: {save_path}"
+                
+        except ImportError as e:
+            return f"Error: Missing dependency. Run 'pip install mss Pillow'. Details: {e}"
+        except Exception as e:
+            audit_logger.log_event("VISION_ERROR", f"Screenshot failed: {e}")
+            return f"Error capturing screenshot: {str(e)}"
+
+    def list_windows(self) -> str:
+        """
+        Lists all visible windows with their titles.
+        
+        Returns:
+            Formatted string listing all open windows.
+        """
+        try:
+            import pygetwindow as gw
+            
+            windows = gw.getAllWindows()
+            visible_windows = [w for w in windows if w.title and w.visible]
+            
+            if not visible_windows:
+                return "No visible windows found."
+            
+            result = ["Open Windows:"]
+            for i, window in enumerate(visible_windows, 1):
+                # Get window info
+                title = window.title[:60] + "..." if len(window.title) > 60 else window.title
+                size = f"{window.width}x{window.height}"
+                pos = f"({window.left}, {window.top})"
+                result.append(f"  {i}. {title}")
+                result.append(f"     Size: {size}, Position: {pos}")
+            
+            audit_logger.log_event("VISION_WINDOWS", f"Listed {len(visible_windows)} windows")
+            return "\n".join(result)
+            
+        except ImportError as e:
+            return f"Error: Missing dependency. Run 'pip install pygetwindow'. Details: {e}"
+        except Exception as e:
+            audit_logger.log_event("VISION_ERROR", f"List windows failed: {e}")
+            return f"Error listing windows: {str(e)}"
+
+    def get_active_window(self) -> str:
+        """Gets information about the currently active/focused window."""
+        try:
+            import pygetwindow as gw
+            
+            active = gw.getActiveWindow()
+            if not active:
+                return "No active window detected."
+            
+            return f"Active Window: {active.title}\nSize: {active.width}x{active.height}\nPosition: ({active.left}, {active.top})"
+            
+        except ImportError as e:
+            return f"Error: Missing dependency. Run 'pip install pygetwindow'. Details: {e}"
+        except Exception as e:
+            return f"Error getting active window: {str(e)}"
+
+    # ========== UI Control Methods (pyautogui) ==========
+    
+    def ui_type_text(self, text: str, interval: float = 0.02) -> str:
+        """
+        Types text using keyboard simulation.
+        
+        Args:
+            text: The text to type
+            interval: Delay between keystrokes (seconds)
+        """
+        try:
+            import pyautogui
+            import time
+            
+            # Safety: Give user time to process the window activation
+            time.sleep(1.0)
+            
+            # Type the text
+            pyautogui.typewrite(text, interval=interval) if text.isascii() else pyautogui.write(text)
+            
+            audit_logger.log_event("UI_TYPE", f"Typed {len(text)} characters")
+            return f"Typed {len(text)} characters successfully."
+            
+        except ImportError:
+            return "Error: pyautogui not installed. Run 'pip install pyautogui'"
+        except Exception as e:
+            return f"Error typing text: {str(e)}"
+
+    def ui_hotkey(self, keys: list) -> str:
+        """
+        Presses a keyboard shortcut (e.g., ['ctrl', 'c'] for copy).
+        
+        Args:
+            keys: List of keys to press together
+        """
+        try:
+            import pyautogui
+            
+            if not keys:
+                return "Error: No keys specified"
+            
+            pyautogui.hotkey(*keys)
+            
+            key_combo = '+'.join(keys)
+            audit_logger.log_event("UI_HOTKEY", f"Pressed: {key_combo}")
+            return f"Pressed hotkey: {key_combo}"
+            
+        except ImportError:
+            return "Error: pyautogui not installed. Run 'pip install pyautogui'"
+        except Exception as e:
+            return f"Error pressing hotkey: {str(e)}"
+
+    def ui_click(self, x: int = None, y: int = None, button: str = "left") -> str:
+        """
+        Clicks the mouse at specified coordinates or current position.
+        
+        Args:
+            x: X coordinate (None = current position)
+            y: Y coordinate (None = current position)
+            button: 'left', 'right', or 'middle'
+        """
+        try:
+            import pyautogui
+            
+            if x is not None and y is not None:
+                pyautogui.click(x, y, button=button)
+                audit_logger.log_event("UI_CLICK", f"Clicked {button} at ({x}, {y})")
+                return f"Clicked {button} button at ({x}, {y})"
+            else:
+                pyautogui.click(button=button)
+                pos = pyautogui.position()
+                audit_logger.log_event("UI_CLICK", f"Clicked {button} at current position")
+                return f"Clicked {button} button at current position ({pos.x}, {pos.y})"
+            
+        except ImportError:
+            return "Error: pyautogui not installed. Run 'pip install pyautogui'"
+        except Exception as e:
+            return f"Error clicking: {str(e)}"
+
+    def ui_move(self, x: int, y: int) -> str:
+        """Moves the mouse to specified coordinates."""
+        try:
+            import pyautogui
+            
+            pyautogui.moveTo(x, y, duration=0.3)
+            audit_logger.log_event("UI_MOVE", f"Moved mouse to ({x}, {y})")
+            return f"Moved mouse to ({x}, {y})"
+            
+        except ImportError:
+            return "Error: pyautogui not installed. Run 'pip install pyautogui'"
+        except Exception as e:
+            return f"Error moving mouse: {str(e)}"
+
+    def ui_scroll(self, clicks: int = 3) -> str:
+        """
+        Scrolls the mouse wheel.
+        
+        Args:
+            clicks: Positive = up, Negative = down
+        """
+        try:
+            import pyautogui
+            
+            pyautogui.scroll(clicks)
+            direction = "up" if clicks > 0 else "down"
+            audit_logger.log_event("UI_SCROLL", f"Scrolled {direction} by {abs(clicks)}")
+            return f"Scrolled {direction} by {abs(clicks)} clicks"
+            
+        except ImportError:
+            return "Error: pyautogui not installed. Run 'pip install pyautogui'"
+        except Exception as e:
+            return f"Error scrolling: {str(e)}"
+
+    def ui_press_key(self, key: str) -> str:
+        """Presses a single key (e.g., 'enter', 'tab', 'escape')."""
+        try:
+            import pyautogui
+            
+            pyautogui.press(key)
+            audit_logger.log_event("UI_PRESS", f"Pressed key: {key}")
+            return f"Pressed key: {key}"
+            
+        except ImportError:
+            return "Error: pyautogui not installed. Run 'pip install pyautogui'"
+        except Exception as e:
+            return f"Error pressing key: {str(e)}"

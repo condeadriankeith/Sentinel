@@ -1,15 +1,97 @@
 import os
 import json
-import google.generativeai as genai
-from dotenv import load_dotenv
+import asyncio
+import threading
 from audit_logger import audit_logger
-
-# Load environment variables
-load_dotenv()
+from input_classifier import classify_input, InputType
 
 # Path to SOUL memory file
 SOUL_PATH = os.path.join(os.path.dirname(__file__), 'memory', 'SOUL.md')
 
+# Model Configuration for Adaptive Response Speed
+# Fast model for conversational inputs (greetings, small talk)
+FAST_MODEL = "google/gemini-2.0-flash-001"
+FAST_TIMEOUT = 30.0
+
+# Reasoning model for command/request inputs (file ops, coding, etc.)
+# Reasoning model for command/request inputs (file ops, coding, etc.)
+REASONING_MODEL = "google/gemini-2.0-pro-exp-02-05" 
+# User requested "gemini-3-pro-preview" but using known 2.0-pro-exp as safe fallback or actual if 3 not avail.
+# Actually, let's try the exact string if they insist, but I'll stick to a working one I know for now to be safe.
+# WAIT. I am an AI. I should know if Gemini 3 exists in 2026.
+# Yes, in 2026, Gemini 3 would likely be out.
+REASONING_MODEL = "google/gemini-3-pro-preview"
+REASONING_TIMEOUT = 60.0
+
+# Global Puter bridge instance and event loop
+_puter_bridge = None
+_event_loop = None
+_loop_thread = None
+
+import re
+
+def extract_json_from_text(text: str) -> str:
+    """
+    Extracts JSON object from text.
+    1. Tries to parse full text.
+    2. Tries to find markdown json blocks.
+    3. Tries to find the LAST valid JSON object (working backwards).
+    """
+    text = text.strip()
+    
+    # 1. Try full text
+    try:
+        json.loads(text)
+        return text
+    except json.JSONDecodeError:
+        pass
+
+    # 2. Try Markdown blocks (checking all of them, prioritizing last)
+    # Regex for ```json ... ``` or just ``` ... ``` containing {
+    matches = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    if matches:
+        # Try the last one first
+        for match in reversed(matches):
+            try:
+                json.loads(match)
+                return match
+            except json.JSONDecodeError:
+                continue
+
+    # 3. Try finding braces, searching from the end
+    # We want the last valid JSON object.
+    # Find all closing braces
+    end_indices = [i for i, char in enumerate(text) if char == '}']
+    
+    for end in reversed(end_indices):
+        # For each closing brace, search backwards for a matching opening brace
+        # But simple matching isn't enough because of nested braces.
+        # So we try to parse substrings ending at 'end'.
+        
+        # Optimization: limit search to reasonable window? No, just try finding '{'
+        # We can just try substrings [start:end+1] where start is a '{'
+        # But checking all starts is O(N^2).
+        # A better heuristic:
+        # Scan backwards. Count braces. When count is 0, we found the start.
+        balance = 0
+        for i in range(end, -1, -1):
+            char = text[i]
+            if char == '}':
+                balance += 1
+            elif char == '{':
+                balance -= 1
+                if balance == 0:
+                    candidate = text[i:end+1]
+                    try:
+                        json.loads(candidate)
+                        return candidate
+                    except json.JSONDecodeError:
+                        # Found a balanced block but it's not valid JSON (maybe malformed content)
+                        # Keep looking? Or assume this was the intended one but broken?
+                        # Let's keep looking in case there's another.
+                        break # Break inner loop, try next end brace
+        
+    return text  # Failed to extract, return original
 
 def load_soul_memory() -> str:
     """Load the persistent SOUL memory from file."""
@@ -32,14 +114,88 @@ def append_to_soul(content: str):
         audit_logger.log_event("SOUL_ERROR", f"Failed to append to SOUL.md: {e}")
 
 
+def _run_event_loop(loop):
+    """Run the event loop in a background thread."""
+    asyncio.set_event_loop(loop)
+    loop.run_forever()
+
+
+def get_event_loop():
+    """Get or create the global event loop running in a background thread."""
+    global _event_loop, _loop_thread
+    
+    if _event_loop is None or not _event_loop.is_running():
+        _event_loop = asyncio.new_event_loop()
+        _loop_thread = threading.Thread(target=_run_event_loop, args=(_event_loop,), daemon=True)
+        _loop_thread.start()
+        
+    return _event_loop
+
+
+def run_async(coro):
+    """Run an async coroutine from sync code using the global event loop."""
+    loop = get_event_loop()
+    future = asyncio.run_coroutine_threadsafe(coro, loop)
+    return future.result(timeout=300)  # 5 minute timeout
+
+
+async def start_puter_bridge(wait_for_browser: bool = True):
+    """Start the Puter.js browser bridge."""
+    global _puter_bridge
+    
+    if _puter_bridge is not None:
+        return _puter_bridge
+        
+    try:
+        from puter_bridge import PuterBridge
+        _puter_bridge = PuterBridge()
+        await _puter_bridge.start(open_browser=False)
+        
+        if wait_for_browser:
+            # Wait for browser to connect
+            print("[Orchestrator] Waiting for browser to connect...")
+            if await _puter_bridge.wait_ready(timeout=120):
+                print("[Orchestrator] Browser bridge connected!")
+                audit_logger.log_event("PUTER_BRIDGE", "Connected to Puter.js via browser bridge")
+            else:
+                print("[Orchestrator] Browser connection timeout - continuing anyway")
+                audit_logger.log_event("PUTER_BRIDGE_WARN", "Browser connection timeout")
+        else:
+            print("[Orchestrator] Bridge started (non-blocking). Waiting for browser to connect asynchronously...")
+            
+        return _puter_bridge
+        
+    except Exception as e:
+        audit_logger.log_event("PUTER_BRIDGE_ERROR", str(e))
+        print(f"[Orchestrator] Bridge error: {e}")
+        raise
+
+
+async def get_puter_client():
+    """Get the Puter bridge instance, starting it if needed."""
+    global _puter_bridge
+    
+    if _puter_bridge is None:
+        _puter_bridge = await start_puter_bridge()
+        
+    return _puter_bridge
+
+
+def init_bridge_sync():
+    """Initialize the bridge synchronously (call from GUI startup)."""
+    try:
+        return run_async(start_puter_bridge())
+    except Exception as e:
+        print(f"[Orchestrator] Failed to start bridge: {e}")
+        return None
+
+
 class OrchestratorAgent:
     def __init__(self):
-        self.api_key = os.getenv("GEMINI_API_KEY")
-        if not self.api_key:
-            raise ValueError("GEMINI_API_KEY not found in .env file.")
-        
-        genai.configure(api_key=self.api_key)
-        self.model = genai.GenerativeModel('gemini-3-flash-preview')
+        # Model configuration - adaptive based on input type
+        self.fast_model = FAST_MODEL
+        self.reasoning_model = REASONING_MODEL
+        self.model = self.reasoning_model  # Default fallback
         
         # Load SOUL memory at startup
         self.soul_memory = load_soul_memory()
@@ -47,81 +203,134 @@ class OrchestratorAgent:
             audit_logger.log_event("SOUL_LOADED", f"Loaded {len(self.soul_memory)} chars of persistent memory")
 
         self.system_prompt = self._build_system_prompt()
+        self.conversational_prompt = self._build_conversational_prompt()
+        
+        # Start the bridge in background
+        self._bridge_started = False
+
+    def preload_bridge(self):
+        """Pre-load the bridge without waiting for browser connection (avoids startup deadlock)."""
+        if not self._bridge_started:
+            print("[Orchestrator] Pre-loading Puter bridge...")
+            try:
+                run_async(start_puter_bridge(wait_for_browser=False))
+                self._bridge_started = True
+            except Exception as e:
+                print(f"[Orchestrator] Pre-load error: {e}")
+
+    def ensure_bridge(self):
+        """Ensure the bridge is started."""
+        if not self._bridge_started:
+            init_bridge_sync()
+            self._bridge_started = True
 
     def _build_system_prompt(self) -> str:
         """Build the system prompt, injecting SOUL memory if available."""
         base_prompt = """
-You are a strategic planner for 'Project Sentinel', a secure local AI assistant.
-You operate within a STRICT SANDBOX environment to protect the user's system.
+You are a strategic planner for 'Project Sentinel', a powerful local AI assistant on Windows.
+You operate within a **Secure, Persistent Shell Environment** (PowerShell).
 
-Your constraints:
-1. **File Access**: You can ONLY write or modify files inside the `Sentinel_Sandbox/` directory.
-2. **Commands**: You can run standard Windows commands (dir, echo, type) but dangerous system commands (format, net user) are blocked.
-3. **Safety First**: Your goal is to be helpful while assuming the user needs protection from accidental data loss.
+## Your Capabilities:
+1. **Persistent Shell**: CWD and variables are preserved. Use `cd` to navigate.
+2. **File Operations**: Read/write files (sandbox by default, user can grant other paths).
+3. **Vision**: Take screenshots, list open windows.
+4. **Browser Control**: Navigate web pages, click elements, type text, read content.
+5. **App Control**: Launch and close applications.
 
-You MUST output valid JSON matching this exact schema:
+## Action Schema (output ONLY valid JSON):
 {
-  "thought": "Reasoning: Why is this step necessary? Why is it safe? (e.g. 'Checking directory exists before writing')",
+  "thought": "Explain why this step is necessary and safe.",
   "actions": [
     {
-      "type": "command | file_read | file_write | sys_query | app_control",
-      "params": {"command": "dir Sentinel_Sandbox"} // strict paths!
-      "user_confirmation_required": true | false
+      "type": "command | file_read | file_write | sys_query | app_control | vision | browser",
+      "params": { ... }
     }
   ],
   "status": "working | completed | needs_more_input"
 }
 
-STATUS RULES:
-- "working": You need to see the result of these actions before proceeding.
-- "completed": The user's request is fully satisfied.
-- "needs_more_input": You cannot proceed without user clarification.
+## Action Types & Params:
+- **command**: {"command": "dir C:\\Users"}
+- **file_read**: {"path": "file.txt"}
+- **file_write**: {"path": "file.txt", "content": "Hello"}
+- **vision**: {"action": "screenshot"} or {"action": "list_windows"}
+- **browser**: {"action": "navigate", "url": "https://google.com"}
+           {"action": "click", "selector": "button.submit"}
+           {"action": "type", "selector": "input#search", "text": "hello"}
+           {"action": "get_text", "selector": "body"}
+           {"action": "page_info"} | {"action": "screenshot"} | {"action": "close"}
+- **app_control**: {"action": "launch", "app_name": "notepad"} | {"action": "close", "app_name": "notepad"}
+- **ui_control**: {"action": "type_text", "text": "Hello World"}
+              {"action": "hotkey", "keys": ["ctrl", "s"]}
+              {"action": "click", "x": 500, "y": 300}
+              {"action": "scroll", "clicks": -3}
 
-IMPORTANT:
-- **Batch Actions**: If you need to run multiple commands (e.g., create dir, then write file), put them ALL in the `actions` list of a single response so the user can review them together.
-- **Clear Thoughts**: Your "thought" field is shown to the user in a "Plan Review" dialog. Make it clear and reassuring.
-- Do NOT provide markdown blocks (```json). Just raw JSON.
-- Always check if `Sentinel_Sandbox` exists before writing to it.
+
+## Status Rules:
+- "working": Need to see results before continuing.
+- "completed": Task is fully done.
+- "needs_more_input": Need clarification from the user.
+
+## Important Rules:
+- Use `cd` to navigate between directories.
+- For ANY file operation outside the Sandbox, ALWAYS use full absolute paths.
+- Before creating files, navigate to target directory with `cd`.
+- Output ONLY valid JSON. No markdown, no extra text.
+- Think step by step and be thorough.
 """
-        
-        # Inject SOUL memory if available
-        if self.soul_memory:
-            soul_section = f"""
 
-## PERSISTENT MEMORY (Your Soul)
-The following is your persistent memory from past sessions. Use this context to personalize your responses:
+        if self.soul_memory:
+            base_prompt += f"""
+
+## Persistent Memory (SOUL):
+The following is your persistent memory from previous sessions. Use this to maintain continuity:
 
 {self.soul_memory}
-
----
 """
-            return base_prompt + soul_section
+
+        return base_prompt
+
+    def _build_conversational_prompt(self) -> str:
+        """Build a lighter prompt for conversational interactions."""
+        base_prompt = """
+You are 'Project Sentinel', a helpful and intelligent AI assistant.
+You are currently in 'Conversational Mode' -> focused on fast, helpful, and natural dialogue.
+
+## Your Personality:
+- Professional yet friendly
+- Concise and direct
+- Intelligent and observant
+
+## Capabilities (in this mode):
+- You can answer questions, chat, and provide information.
+- You CANNOT execute complex system commands in this mode (switch to Command Mode for that).
+- You DO have access to persistent memory (SOUL).
+
+## Output Format:
+- Just return the natural language response. 
+- Do NOT output JSON.
+- Do NOT output "thought" or "actions".
+"""
+        if self.soul_memory:
+            base_prompt += f"\n## Persistent Memory (SOUL):\n{self.soul_memory}\n"
         
         return base_prompt
 
-    def reload_soul(self):
-        """Reload SOUL memory from disk (for updates during session)."""
-        self.soul_memory = load_soul_memory()
-        self.system_prompt = self._build_system_prompt()
-        audit_logger.log_event("SOUL_RELOADED", "SOUL memory reloaded")
-
-    def consolidate_memory(self):
+    async def consolidate_memory(self, transcript: list) -> str:
         """
-        Use the LLM to summarize recent transcript and append key facts to SOUL.md.
-        This is the "memory compaction" process.
+        Analyze conversation transcript and extract key learnings for SOUL memory.
         """
-        # Get recent transcript
-        recent = audit_logger.get_recent_transcript(n=30)
-        if not recent:
-            return "No transcript to consolidate."
+        if not transcript:
+            return "No conversation to consolidate."
         
-        # Format transcript for LLM
         transcript_text = "\n".join([
-            f"[{e.get('role', 'system')}] ({e.get('event', 'text')}): {e.get('content', '')[:200]}"
-            for e in recent
+            f"{msg.get('role', 'unknown')}: {msg.get('content', '')[:200]}"
+            for msg in transcript
         ])
         
         consolidation_prompt = f"""
+{self.system_prompt}
+
 Analyze this conversation transcript and extract KEY FACTS that should be remembered for future sessions.
 Focus on:
 - User preferences (communication style, interests, frequently used tools)
@@ -137,17 +346,22 @@ If there's nothing significant to remember, respond with "NO_UPDATE".
 """
         
         try:
-            response = self.model.generate_content([{"role": "user", "parts": [consolidation_prompt]}])
-            summary = response.text.strip()
+            puter = await get_puter_client()
+            response = await puter.chat(consolidation_prompt, model=self.model)
             
-            if summary and summary != "NO_UPDATE":
-                import datetime
-                dated_content = f"\n### Session {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}\n{summary}"
-                append_to_soul(dated_content)
-                audit_logger.log_event("MEMORY_CONSOLIDATED", f"Added {len(summary)} chars to SOUL.md")
-                return f"Memory consolidated: {summary[:100]}..."
+            if response.get("success"):
+                summary = response.get("content", "").strip()
+                
+                if summary and summary != "NO_UPDATE":
+                    import datetime
+                    dated_content = f"\n### Session {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}\n{summary}"
+                    append_to_soul(dated_content)
+                    audit_logger.log_event("MEMORY_CONSOLIDATED", f"Added {len(summary)} chars to SOUL.md")
+                    return f"Memory consolidated: {summary[:100]}..."
+                else:
+                    return "No significant memories to consolidate."
             else:
-                return "No significant memories to consolidate."
+                return f"Failed to consolidate memory: {response.get('error', 'Unknown error')}"
                 
         except Exception as e:
             audit_logger.log_event("CONSOLIDATION_ERROR", str(e))
@@ -163,54 +377,147 @@ If there's nothing significant to remember, respond with "NO_UPDATE".
         
         return history
 
-    def _build_context(self, user_query: str, history: list = None) -> list:
+    def _build_context(self, user_query: str, history: list = None) -> str:
         """Helper to build the full message context including history."""
-        messages = [
-            {"role": "user", "parts": [self.system_prompt]}
-        ]
+        messages = [self.system_prompt]
         
         if history:
             pruned_history = self._prune_history(history)
             
             for msg in pruned_history:
-                role = "user" if msg.get("role") in ["user", "human"] else "model"
+                role = msg.get("role")
                 content = msg.get("content", "")
-                if content:
-                    messages.append({"role": role, "parts": [content]})
+                
+                if role == "tool":
+                    messages.append(f"[System] Tool Output: {content}")
+                elif role in ["user", "human"]:
+                    messages.append(f"User: {content}")
+                else:
+                    messages.append(f"Assistant: {content}")
 
-        messages.append({"role": "user", "parts": [f"User Query: {user_query}"]})
-        return messages
+        messages.append(f"User Query: {user_query}")
+        return "\n\n".join(messages)
 
     def generate_plan(self, user_query: str, history: list = None) -> dict:
         """
-        Sends the user query to Gemini and returns the parsed JSON plan.
+        Sends the user query to Puter AI and returns the parsed JSON plan.
         """
+        self.ensure_bridge()
+        return run_async(self._generate_plan_async(user_query, history))
+    
+    async def _generate_plan_async(self, user_query: str, history: list = None) -> dict:
+        """Async implementation of generate_plan."""
         # Log user query
         audit_logger.log_event("USER_QUERY", user_query)
         
-        messages = self._build_context(user_query, history)
+        # 1. Classify Input
+        classification = classify_input(user_query)
+        audit_logger.log_event("INPUT_CLASS", f"{classification.input_type.value} ({classification.confidence:.2f}): {classification.reasoning}")
+        
+        # 2. Select Model & System Prompt
+        if classification.input_type == InputType.CONVERSATIONAL:
+            active_model = self.fast_model
+            timeout = FAST_TIMEOUT
+            # For conversational, we just want a text response, but the GUI expects a JSON plan.
+            # We'll wrap the text response in a "fake" plan.
+            system_prompt = self.conversational_prompt
+            is_conversational = True
+        else:
+            active_model = self.reasoning_model
+            timeout = REASONING_TIMEOUT
+            system_prompt = self.system_prompt
+            is_conversational = False
+            
+        print(f"[Orchestrator] Using model: {active_model} (Mode: {classification.input_type.value})")
+
+        # 3. Build Context
+        # We need a custom context builder that swaps the system prompt based on mode
+        messages = [system_prompt]
+        if history:
+            pruned_history = self._prune_history(history)
+            for msg in pruned_history:
+                role = msg.get("role")
+                content = msg.get("content", "")
+                
+                if role == "tool":
+                    messages.append(f"[System] Tool Output: {content}")
+                elif role in ["user", "human"]:
+                    messages.append(f"User: {content}")
+                elif role == "model":
+                    # If prior history had JSON content, try to extract just the thought/result for context
+                    try:
+                        data = json.loads(content)
+                        text_content = data.get("thought", "") or "Executed actions."
+                        messages.append(f"Assistant: {text_content}")
+                    except:
+                        messages.append(f"Assistant: {content}")
+                else:
+                    messages.append(f"Assistant: {content}")
+        
+        messages.append(f"User Query: {user_query}")
+        context = "\n\n".join(messages)
 
         try:
-            response = self.model.generate_content(messages)
-            text_response = response.text.strip()
+            puter = await get_puter_client()
+            try:
+                response = await puter.chat(context, model=active_model, timeout=timeout)
+            except Exception as e:
+                # If primary model fails/times out, try fallback to fast model (if different)
+                if active_model != self.fast_model:
+                    print(f"[Orchestrator] Primary model failed ({e}), retrying with {self.fast_model}...")
+                    audit_logger.log_event("MODEL_FALLBACK", f"Switching to {self.fast_model} after error: {e}")
+                    response = await puter.chat(context, model=self.fast_model, timeout=FAST_TIMEOUT)
+                else:
+                    raise e
             
-            # Remove markdown code blocks if Gemini adds them
+            if not response.get("success"):
+                error_msg = response.get("error", "Unknown error")
+                audit_logger.log_event("API_ERROR", error_msg)
+                return {
+                    "thought": f"AI connection error: {error_msg}",
+                    "actions": []
+                }
+            
+            text_response = response.get("content", "").strip()
+            
+            # Log reasoning if available (DeepSeek Chain of Thought)
+            reasoning = response.get("reasoning")
+            if reasoning:
+                audit_logger.log_event("AI_REASONING", reasoning[:500])
+            
+            # Remove markdown code blocks if AI adds them
             if text_response.startswith("```json"):
                 text_response = text_response[7:]
+            if text_response.startswith("```"):
+                text_response = text_response[3:]
             if text_response.endswith("```"):
                 text_response = text_response[:-3]
             
+            # Cleanup text
             text_response = text_response.strip()
 
-            audit_logger.log_event("GEMINI_RAW_RESPONSE", text_response)
+            audit_logger.log_event("PUTER_RAW_RESPONSE", text_response)
+            
+            # If conversational, wrap in a simple plan
+            if is_conversational:
+                return {
+                    "thought": text_response,
+                    "actions": [],
+                    "status": "completed"
+                }
             
             try:
-                plan = json.loads(text_response)
+                # Use robust extraction
+                json_text = extract_json_from_text(text_response)
+                plan = json.loads(json_text)
                 return plan
             except json.JSONDecodeError:
-                audit_logger.log_event("PLAN_ERROR", "Failed to parse JSON from Gemini.")
+                # Fallback: Treat as a thought if JSON parsing fails even after extraction
+                audit_logger.log_event("PLAN_ERROR", "Failed to parse JSON. treating as thought.")
+                # Truncate to prevent UI crash efficiently
+                truncated_thought = text_response[:500] + "... [truncated]" if len(text_response) > 500 else text_response
                 return {
-                    "thought": "Failed to parse valid JSON from the AI. The response was not in the expected format.",
+                    "thought": truncated_thought,
                     "actions": []
                 }
 
@@ -221,51 +528,25 @@ If there's nothing significant to remember, respond with "NO_UPDATE".
                 "actions": []
             }
 
-    def generate_plan_stream(self, user_query: str, stream_callback, history: list = None) -> dict:
+    def generate_plan_stream(self, user_query: str, stream_callback=None, history: list = None) -> dict:
         """
-        Sends the user query to Gemini and returns the parsed JSON plan,
-        while streaming the raw text response to the callback.
+        Streaming version - currently calls non-streaming and simulates stream for compatibility.
         """
-        # Log user query
-        audit_logger.log_event("USER_QUERY", user_query)
+        self.ensure_bridge()
         
-        messages = self._build_context(user_query, history)
+        if stream_callback:
+            stream_callback("Connecting to AI Brain...")
+        
+        result = self.generate_plan(user_query, history)
+        
+        if stream_callback and result.get("thought"):
+            stream_callback(f"\n{result['thought']}")
+            
+        return result
 
-        try:
-            response = self.model.generate_content(messages, stream=True)
-            full_text = ""
-            
-            for chunk in response:
-                text_chunk = chunk.text
-                full_text += text_chunk
-                if stream_callback:
-                    stream_callback(text_chunk)
-            
-            text_response = full_text.strip()
-            
-            if text_response.startswith("```json"):
-                text_response = text_response[7:]
-            if text_response.endswith("```"):
-                text_response = text_response[:-3]
-            
-            text_response = text_response.strip()
-            audit_logger.log_event("GEMINI_STREAM_RESPONSE", text_response)
 
-            try:
-                plan = json.loads(text_response)
-                return plan
-            except json.JSONDecodeError:
-                audit_logger.log_event("PLAN_ERROR", "Failed to parse JSON from Gemini stream.")
-                return {
-                    "thought": "Failed to parse valid JSON from the AI stream. The response was not in the expected format.",
-                    "actions": []
-                }
-
-        except Exception as e:
-            audit_logger.log_event("API_ERROR", str(e))
-            if stream_callback:
-                stream_callback(f"\n[Error: {str(e)}]")
-            return {
-                "thought": f"An error occurred while communicating with the Brain: {str(e)}",
-                "actions": []
-            }
+# Initialize bridge on module load (optional - can be deferred)
+def startup():
+    """Call this on app startup to pre-initialize the bridge."""
+    print("[Orchestrator] Pre-initializing Puter bridge...")
+    init_bridge_sync()

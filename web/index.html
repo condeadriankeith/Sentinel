@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Project Sentinel</title>
+    <link rel="stylesheet" href="css/style.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
+        rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+    <script src="https://js.puter.com/v2/"></script>
+</head>
+
+<body>
+    <!-- Ambient Background -->
+    <div class="ambient-glow"></div>
+
+    <div class="app-container">
+        <!-- Header -->
+        <header class="app-header">
+            <div class="brand">
+                <div class="logo-icon">
+                    <div class="logo-inner"></div>
+                </div>
+                <span>Sentinel</span>
+            </div>
+            <div class="status-badge" id="connection-status">
+                <div class="status-dot"></div>
+                <span id="status-text">Connecting...</span>
+            </div>
+        </header>
+
+        <!-- Chat Area -->
+        <main class="chat-container" id="chat-container">
+            <div class="welcome-message">
+                <h2>What can I help with?</h2>
+                <p>I can control your browser, manage files, and execute commands.</p>
+            </div>
+            <!-- Messages will be injected here -->
+        </main>
+
+        <!-- Input Area (Floating) -->
+        <div class="input-container">
+            <div class="input-wrapper">
+                <textarea id="user-input" placeholder="Ask Sentinel..." rows="1"></textarea>
+                <button id="send-btn" class="send-btn">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                        <path d="M5 12H19" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                            stroke-linejoin="round" />
+                        <path d="M12 5L19 12L12 19" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                            stroke-linejoin="round" />
+                    </svg>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Plan Review Modal -->
+    <div id="plan-modal" class="modal hidden">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3>Review Plan</h3>
+                <button class="close-modal" id="close-modal">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="thought-process" id="modal-thought"></div>
+                <div class="plan-actions" id="modal-actions"></div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn secondary" id="cancel-plan">Cancel</button>
+                <button class="btn primary" id="execute-plan">Execute</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="js/app.js"></script>
+    <script src="js/bridge.js"></script>
+</body>
+
+</html>

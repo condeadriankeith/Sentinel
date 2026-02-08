@@ -5,6 +5,7 @@ Implements the Agentic Gateway Architecture.
 """
 import asyncio
 import uuid
+import logging
 from typing import Dict, Optional
 from contextlib import asynccontextmanager
 
@@ -64,23 +65,45 @@ class GatewayState:
         self.lane_queue: Optional[LaneQueue] = None
         self.sessions: Dict[str, dict] = {}
         self.websocket_connections: Dict[str, WebSocket] = {}
+        self.pending_approvals: Dict[str, dict] = {} # For plan approval events
     
-    def initialize(self):
+    async def initialize(self):
         """Initialize all components."""
+        print("[Gateway] Initializing components...")
         audit_logger.log_event("GATEWAY_INIT", "Initializing Gateway components...")
         
-        self.orchestrator = OrchestratorAgent()
-        self.validator = SecurityValidator()
-        self.toolkit = Toolkit(self.validator)
-        self.lane_queue = LaneQueue()
-        self.lane_queue.set_toolkit(self.toolkit)
-        
-        audit_logger.log_event("GATEWAY_READY", "All components initialized successfully")
+        try:
+            self.orchestrator = OrchestratorAgent()
+            print("[Gateway] Orchestrator Brain initialized.")
+            
+            self.validator = SecurityValidator()
+            self.toolkit = Toolkit(self.validator)
+            self.lane_queue = LaneQueue()
+            self.lane_queue.set_toolkit(self.toolkit)
+            print("[Gateway] Executor Hands initialized.")
+
+            # Pre-load the AI Brain bridge (non-blocking) so it's ready for the frontend
+            self.orchestrator.preload_bridge()
+
+            # Browser launch removed as per user request to use default system browser (via RunWebSentinel.bat)
+            
+            audit_logger.log_event("GATEWAY_READY", "All components initialized successfully")
+            print("[Gateway] System READY.")
+            
+        except Exception as e:
+            print(f"[Gateway] CRITICAL INIT ERROR: {e}")
+            audit_logger.log_event("GATEWAY_INIT_ERROR", str(e))
+            raise e
     
     def shutdown(self):
         """Cleanup on shutdown."""
+        print("[Gateway] Shutting down...")
         if self.lane_queue:
             self.lane_queue.shutdown()
+        # Close browser if open
+        if self.toolkit and self.toolkit._browser:
+            self.toolkit._browser.close()
+        
         audit_logger.log_event("GATEWAY_SHUTDOWN", "Gateway shutting down")
     
     def create_session(self) -> str:
@@ -110,7 +133,7 @@ state = GatewayState()
 async def lifespan(app: FastAPI):
     """Manage application lifespan - startup and shutdown."""
     # Startup
-    state.initialize()
+    await state.initialize()
     yield
     # Shutdown
     state.shutdown()
@@ -120,12 +143,24 @@ async def lifespan(app: FastAPI):
 # FastAPI Application
 # ============================================================================
 
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
+import os
+
+# ... (imports remain)
+
 app = FastAPI(
     title="Sentinel Gateway",
     description="Agentic Gateway for Project Sentinel - manages AI brain and execution hands",
     version="1.0.0",
     lifespan=lifespan
 )
+
+# Mount static files
+# Ensure 'web' directory exists relative to this script
+WEB_DIR = os.path.join(os.path.dirname(__file__), "web")
+if os.path.exists(WEB_DIR):
+    app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
 # CORS middleware for GUI client
 app.add_middleware(
@@ -143,8 +178,19 @@ app.add_middleware(
 
 @app.get("/")
 async def root():
-    """Health check endpoint."""
-    return {"status": "online", "service": "Sentinel Gateway"}
+    """Serve the Web Frontend."""
+    index_path = os.path.join(WEB_DIR, "index.html")
+    if os.path.exists(index_path):
+        return FileResponse(index_path)
+    return {"status": "online", "service": "Sentinel Gateway", "message": "Web frontend not found at /web/index.html"}
+
+@app.get("/css/{path:path}")
+async def serve_css(path: str):
+    return FileResponse(os.path.join(WEB_DIR, "css", path))
+
+@app.get("/js/{path:path}")
+async def serve_js(path: str):
+    return FileResponse(os.path.join(WEB_DIR, "js", path))
 
 
 @app.post("/session/start", response_model=SessionResponse)
@@ -161,6 +207,138 @@ async def start_session():
         message="Session created successfully"
     )
 
+async def process_query(session_id: str, query: str, websocket: WebSocket):
+    """
+    Background task to process a query and stream results via WebSocket.
+    """
+    try:
+        session = state.get_session(session_id)
+        history = session.get("history", [])
+        
+        # 1. Thought Plan
+        print(f"[Brain] Thinking about: {query}")
+        
+        # We need to run the blocking orchestrator in a thread to not block WS
+        loop = asyncio.get_event_loop()
+        plan = await loop.run_in_executor(None, state.orchestrator.generate_plan, query, history)
+        
+        thought = plan.get("thought", "")
+        actions = plan.get("actions", [])
+        status = plan.get("status", "completed")
+        
+        # Send Thought to UI
+        await websocket.send_json({
+            "type": "thought", 
+            "content": thought,
+            "session_id": session_id
+        })
+        
+        # Update History
+        session["history"].append({"role": "user", "content": query})
+        session["history"].append({"role": "assistant", "content": thought})
+        
+        # 2. Plan Review (if needed)
+        plan_data = {"thought": thought, "actions": actions}
+        
+        # Check if any action requires confirmation
+        needs_confirmation = False
+        for action in actions:
+            # We can use the validator to check risk
+            validation = state.validator.validate(action)
+            is_risky = validation.get("risk") == "CRITICAL"
+            if is_risky or state.validator.requires_confirmation(action, validation):
+                needs_confirmation = True
+                break
+        
+        if actions and needs_confirmation:
+             # Create an event for approval
+            approval_event = asyncio.Event()
+            state.pending_approvals[session_id] = {
+                "event": approval_event,
+                "approved": False,
+                "plan": plan_data
+            }
+            
+            # Send Plan Review Request
+            await websocket.send_json({
+                "type": "plan_review",
+                "thought": thought,
+                "plan": actions,
+                "session_id": session_id
+            })
+            
+            print(f"[Gateway] Waiting for user approval for session {session_id}...")
+            # Wait for approval
+            await approval_event.wait()
+            
+            decision = state.pending_approvals[session_id]["approved"]
+            del state.pending_approvals[session_id]
+            
+            if not decision:
+                print(f"[Gateway] Plan rejected by user.")
+                await websocket.send_json({
+                    "type": "complete",
+                    "session_id": session_id,
+                    "status": "rejected"
+                })
+                return # Stop execution
+
+        # 3. Execution
+        for action in actions:
+             # Validate
+            validation = state.validator.validate(action)
+            if not validation["allowed"]:
+                 await websocket.send_json({
+                    "type": "tool_log",
+                    "action": action,
+                    "status": f"BLOCKED: {validation.get('reason')}"
+                })
+                 continue
+
+            # Queue
+            await websocket.send_json({
+                "type": "tool_log",
+                "action": action,
+                "status": "Queued"
+            })
+            
+            # Enqueue and wait
+            # Note: This is blocking the 'process_query' task, which is fine
+            # We use enqueue_and_wait to get the result synchronously (wrapped in async)
+            
+            print(f"[Executor] Running action: {action.get('type')}")
+            
+            # Use run_in_executor because enqueue_and_wait blocks
+            task_result = await loop.run_in_executor(
+                None, 
+                state.lane_queue.enqueue_and_wait, 
+                action, 
+                None, 
+                60.0 # 60s timeout
+            )
+            
+            # Send Result
+            await websocket.send_json({
+                "type": "tool_result",
+                "action": action,
+                "result": task_result
+            })
+        
+        # 4. Completion
+        await websocket.send_json({
+            "type": "complete",
+            "session_id": session_id
+        })
+        print(f"[Gateway] Request completed.")
+
+    except Exception as e:
+        print(f"[Gateway] Process Error: {e}")
+        import traceback
+        traceback.print_exc()
+        await websocket.send_json({
+            "type": "error",
+            "message": str(e)
+        })
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest):
@@ -209,7 +387,7 @@ async def chat(request: ChatRequest):
 
 @app.get("/queue/status", response_model=QueueStatusResponse)
 async def queue_status():
-    """Get the current status of the Lane Queue."""
+    """Get the current queue status."""
     if not state.lane_queue:
         raise HTTPException(status_code=503, detail="Lane Queue not initialized")
     
@@ -219,7 +397,7 @@ async def queue_status():
 
 @app.post("/memory/consolidate")
 async def consolidate_memory():
-    """Trigger memory consolidation (transcript to SOUL.md)."""
+    """Trigger memory consolidation."""
     if not state.orchestrator:
         raise HTTPException(status_code=503, detail="Orchestrator not initialized")
     
@@ -229,7 +407,7 @@ async def consolidate_memory():
 
 @app.post("/memory/reload")
 async def reload_soul():
-    """Reload SOUL memory from disk."""
+    """Reload SOUL memory."""
     if not state.orchestrator:
         raise HTTPException(status_code=503, detail="Orchestrator not initialized")
     
@@ -245,104 +423,67 @@ async def reload_soul():
 async def websocket_endpoint(websocket: WebSocket, client_id: str):
     """
     WebSocket endpoint for real-time streaming.
-    Streams thoughts, tool execution logs, and final answers back to the client.
-    
-    Message format:
-    - {"type": "connected", "client_id": "..."}
-    - {"type": "thought", "content": "..."}
-    - {"type": "tool_log", "action": {...}, "status": "queued|executing|completed"}
-    - {"type": "result", "content": "..."}
-    - {"type": "error", "message": "..."}
+    Handles connection and spawns background tasks for queries.
     """
-    await websocket.accept()
-    state.websocket_connections[client_id] = websocket
-    
-    audit_logger.log_event("WS_CONNECT", f"Client connected: {client_id}")
-    
-    # Send connection confirmation
-    await websocket.send_json({
-        "type": "connected",
-        "client_id": client_id
-    })
-    
     try:
+        await websocket.accept()
+        print(f"[WS] Connection accepted from: {client_id}")
+        state.websocket_connections[client_id] = websocket
+        
+        audit_logger.log_event("WS_CONNECT", f"Client connected: {client_id}")
+        
+        # Send connection confirmation
+        await websocket.send_json({
+            "type": "connected",
+            "client_id": client_id
+        })
+        
         while True:
             # Receive messages from client
-            data = await websocket.receive_json()
-            
-            if data.get("type") == "query":
-                query = data.get("query", "")
-                session_id = data.get("session_id")
+            try:
+                data = await websocket.receive_json()
+                msg_type = data.get("type")
                 
-                # Get or create session
-                if not session_id or not state.get_session(session_id):
+                # print(f"[WS] Received: {msg_type}") # Verbose
+                
+                session_id = data.get("session_id")
+                if session_id and not state.get_session(session_id):
                     session_id = state.create_session()
                 
-                session = state.get_session(session_id)
-                history = session.get("history", [])
-                
-                # Stream callback for real-time updates
-                async def stream_to_ws(chunk: str):
-                    await websocket.send_json({
-                        "type": "stream",
-                        "content": chunk
-                    })
-                
-                # Generate plan with streaming
-                # Note: For true streaming, we'd need to modify generate_plan_stream
-                # to work with async callbacks. For now, we'll send the full response.
-                plan = state.orchestrator.generate_plan(query, history)
-                
-                # Send thought
-                await websocket.send_json({
-                    "type": "thought",
-                    "content": plan.get("thought", "")
-                })
-                
-                # Process and send actions
-                actions = plan.get("actions", [])
-                for action in actions:
-                    validation = state.validator.validate(action)
+                if msg_type == "query":
+                    query = data.get("query", "")
                     
-                    await websocket.send_json({
-                        "type": "tool_log",
-                        "action": action,
-                        "validation": validation,
-                        "status": "queued" if validation["allowed"] else "blocked"
-                    })
+                    # Ensure Session ID exists
+                    if not session_id or not state.get_session(session_id):
+                        session_id = state.create_session()
+                        await websocket.send_json({"type": "session_init", "session_id": session_id})
                     
-                    if validation["allowed"]:
-                        # Execute through lane queue and get result
-                        result = state.lane_queue.enqueue_and_wait(action)
-                        
-                        await websocket.send_json({
-                            "type": "tool_result",
-                            "action": action,
-                            "result": result
-                        })
+                    # Spawn background task for processing
+                    asyncio.create_task(process_query(session_id, query, websocket))
                 
-                # Update session history
-                session["history"].append({"role": "user", "content": query})
-                session["history"].append({"role": "assistant", "content": plan.get("thought", "")})
+                elif msg_type == "plan_approval":
+                    # Handle approval decision
+                    approved = data.get("approved", False)
+                    if session_id in state.pending_approvals:
+                        pending = state.pending_approvals[session_id]
+                        pending["approved"] = approved
+                        pending["event"].set() # Wake up the processing task
                 
-                # Send completion
-                await websocket.send_json({
-                    "type": "complete",
-                    "status": plan.get("status", "completed"),
-                    "session_id": session_id
-                })
-            
-            elif data.get("type") == "ping":
-                await websocket.send_json({"type": "pong"})
+                elif msg_type == "ping":
+                    await websocket.send_json({"type": "pong"})
+
+            except WebSocketDisconnect:
+                print(f"[WS] Client disconnected: {client_id}")
+                audit_logger.log_event("WS_DISCONNECT", f"Client disconnected: {client_id}")
+                break
+            except Exception as e:
+                print(f"[WS] Message Error: {e}")
+                audit_logger.log_event("WS_MSG_ERROR", f"Error handling message: {e}")
+                break
     
-    except WebSocketDisconnect:
-        audit_logger.log_event("WS_DISCONNECT", f"Client disconnected: {client_id}")
     except Exception as e:
+        print(f"[WS] Connection Error: {e}")
         audit_logger.log_event("WS_ERROR", f"WebSocket error for {client_id}: {e}")
-        await websocket.send_json({
-            "type": "error",
-            "message": str(e)
-        })
     finally:
         if client_id in state.websocket_connections:
             del state.websocket_connections[client_id]

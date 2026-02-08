@@ -23,7 +23,8 @@
     ],
     "MODERATE": [
       "write_file",
-      "net_access"
+      "net_access",
+      "ui_control"
     ],
     "SAFE": [
       "read_file",
@@ -45,6 +46,7 @@
   ],
   "auto_confirm_actions": [
     "sys_query",
-    "file_read"
+    "file_read",
+    "ui_control"
   ]
 }

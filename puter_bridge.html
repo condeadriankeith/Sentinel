@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sentinel AI Brain</title>
+    <script src="https://js.puter.com/v2/"></script>
+    <style>
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            font-family: 'Segoe UI', system-ui, sans-serif;
+            background: linear-gradient(135deg, #0f0f1a 0%, #1a1a2e 50%, #16213e 100%);
+            color: #e0e0e0;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 40px 20px;
+        }
+
+        .container {
+            max-width: 700px;
+            width: 100%;
+        }
+
+        .header {
+            text-align: center;
+            margin-bottom: 30px;
+        }
+
+        .header h1 {
+            font-size: 28px;
+            background: linear-gradient(90deg, #00d9ff, #00ff88);
+            -webkit-background-clip: text;
+            background-clip: text;
+            -webkit-text-fill-color: transparent;
+            margin-bottom: 8px;
+        }
+
+        .header p {
+            color: #888;
+            font-size: 14px;
+        }
+
+        .status-card {
+            background: rgba(255, 255, 255, 0.05);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            border-radius: 16px;
+            padding: 24px;
+            margin-bottom: 20px;
+        }
+
+        .status-row {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            margin-bottom: 12px;
+        }
+
+        .status-row:last-child {
+            margin-bottom: 0;
+        }
+
+        .indicator {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            flex-shrink: 0;
+        }
+
+        .indicator.connected {
+            background: #00ff88;
+            box-shadow: 0 0 10px #00ff88;
+        }
+
+        .indicator.waiting {
+            background: #ffaa00;
+            animation: pulse 1.5s infinite;
+        }
+
+        .indicator.error {
+            background: #ff4444;
+        }
+
+        @keyframes pulse {
+
+            0%,
+            100% {
+                opacity: 1;
+            }
+
+            50% {
+                opacity: 0.4;
+            }
+        }
+
+        .status-label {
+            color: #888;
+            width: 100px;
+        }
+
+        .status-value {
+            color: #fff;
+        }
+
+        .log-container {
+            background: rgba(0, 0, 0, 0.4);
+            border-radius: 12px;
+            padding: 16px;
+            max-height: 400px;
+            overflow-y: auto;
+        }
+
+        .log-entry {
+            font-family: 'Consolas', monospace;
+            font-size: 12px;
+            padding: 4px 0;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+        }
+
+        .log-entry:last-child {
+            border-bottom: none;
+        }
+
+        .log-entry .time {
+            color: #666;
+            margin-right: 8px;
+        }
+
+        .log-entry.info .msg {
+            color: #88ccff;
+        }
+
+        .log-entry.success .msg {
+            color: #00ff88;
+        }
+
+        .log-entry.error .msg {
+            color: #ff6666;
+        }
+
+        .log-entry.thinking .msg {
+            color: #ffcc00;
+            font-style: italic;
+        }
+
+        .model-info {
+            text-align: center;
+            margin-top: 20px;
+            padding: 12px;
+            background: rgba(0, 217, 255, 0.1);
+            border-radius: 8px;
+            font-size: 13px;
+        }
+
+        .model-info strong {
+            color: #00d9ff;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>Sentinel AI Brain</h1>
+            <p>Puter.js Bridge - DeepSeek Reasoning Engine</p>
+        </div>
+        <div class="status-card">
+            <div class="status-row">
+                <span class="indicator waiting" id="puterIndicator"></span>
+                <span class="status-label">Puter.js:</span>
+                <span class="status-value" id="puterStatus">Initializing...</span>
+            </div>
+            <div class="status-row">
+                <span class="indicator waiting" id="wsIndicator"></span>
+                <span class="status-label">Sentinel:</span>
+                <span class="status-value" id="wsStatus">Waiting...</span>
+            </div>
+        </div>
+        <div class="log-container" id="log"></div>
+        <div class="model-info">Model: <strong id="activeModel">deepseek/deepseek-v3.2-speciale</strong></div>
+    </div>
+
+    <script>
+        const BRIDGE_PORT = 8765;
+        const DEFAULT_MODEL = 'deepseek/deepseek-v3.2-speciale';
+        let ws = null;
+        let authReady = false;
+
+        function log(msg, type = 'info') {
+            const logDiv = document.getElementById('log');
+            const entry = document.createElement('div');
+            entry.className = `log-entry ${type}`;
+            entry.innerHTML = `<span class="time">${new Date().toLocaleTimeString()}</span><span class="msg">${msg}</span>`;
+            logDiv.appendChild(entry);
+            logDiv.scrollTop = logDiv.scrollHeight;
+            console.log(`[${type}] ${msg}`);
+        }
+
+        function setStatus(elem, indicator, text, state) {
+            document.getElementById(elem).textContent = text;
+            document.getElementById(indicator).className = `indicator ${state}`;
+        }
+
+        async function initAuth() {
+            log('Initializing Puter.js...');
+            setStatus('puterStatus', 'puterIndicator', 'Ready (auth on demand)', 'connected');
+            authReady = true;
+            log('Puter.js ready - auth will happen on first AI request', 'success');
+            return true;
+        }
+
+        async function handleAIRequest(requestId, prompt, options = {}) {
+            const model = options.model || DEFAULT_MODEL;
+            document.getElementById('activeModel').textContent = model;
+
+            try {
+                log(`Sending to ${model.split('/')[1]}...`, 'thinking');
+
+                // Visual timeout warning
+                const timeoutWarning = setTimeout(() => {
+                    log(`Still thinking... (${model} is taking longer than usual)`, 'waiting');
+                }, 30000);
+
+                let fullContent = '';
+                let reasoning = '';
+
+                try {
+                    // Puter.js will automatically handle auth when making the request
+                    // This triggers the popup only if needed
+                    if (options.stream !== false) {
+                        const stream = await puter.ai.chat(prompt, { model: model, stream: true });
+                        for await (const part of stream) {
+                            if (part?.reasoning) reasoning += part.reasoning;
+                            else if (part?.text) fullContent += part.text;
+                        }
+                    } else {
+                        const response = await puter.ai.chat(prompt, { model: model });
+                        fullContent = response.message?.content || String(response);
+                    }
+                } finally {
+                    clearTimeout(timeoutWarning);
+                }
+
+                log(`Response: ${fullContent.length} chars`, 'success');
+                setStatus('puterStatus', 'puterIndicator', 'Authenticated', 'connected');
+
+                return { requestId, success: true, content: fullContent, reasoning: reasoning || null, model };
+            } catch (error) {
+                log(`Error: ${error.message}`, 'error');
+                return { requestId, success: false, error: error.message };
+            }
+        }
+
+        function connectWebSocket() {
+            setStatus('wsStatus', 'wsIndicator', 'Connecting...', 'waiting');
+
+            try {
+                ws = new WebSocket(`ws://localhost:${BRIDGE_PORT}`);
+            } catch (e) {
+                setStatus('wsStatus', 'wsIndicator', 'Failed', 'error');
+                setTimeout(connectWebSocket, 3000);
+                return;
+            }
+
+            ws.onopen = () => {
+                setStatus('wsStatus', 'wsIndicator', 'Connected', 'connected');
+                log('Connected to Sentinel backend', 'success');
+                ws.send(JSON.stringify({ type: 'bridge_ready' }));
+            };
+
+            ws.onmessage = async (event) => {
+                try {
+                    const data = JSON.parse(event.data);
+                    if (data.type === 'ai_request') {
+                        log(`Request: "${data.prompt.substring(0, 50)}..."`, 'info');
+                        const result = await handleAIRequest(data.requestId, data.prompt, data.options || {});
+                        ws.send(JSON.stringify({ type: 'ai_response', ...result }));
+                    } else if (data.type === 'ping') {
+                        ws.send(JSON.stringify({ type: 'pong' }));
+                    }
+                } catch (err) {
+                    log(`Message error: ${err.message}`, 'error');
+                }
+            };
+
+            ws.onclose = () => {
+                setStatus('wsStatus', 'wsIndicator', 'Disconnected', 'waiting');
+                log('Reconnecting in 3s...', 'info');
+                setTimeout(connectWebSocket, 3000);
+            };
+
+            ws.onerror = () => setStatus('wsStatus', 'wsIndicator', 'Error', 'error');
+        }
+
+        window.onload = async () => {
+            log('Sentinel AI Brain starting...');
+            await initAuth();
+            connectWebSocket();
+        };
+    </script>
+</body>
+
+</html>

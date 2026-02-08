@@ -19,7 +19,7 @@ def main():
         is_admin_mode = toolkit.is_admin()
         status_msg = "ADMIN MODE" if is_admin_mode else "User Mode (Safe)"
         
-        print(f"[SENTINEL] System ready. Brain (Gemini) connected. Hands (Executor) secured.")
+        print(f"[SENTINEL] System ready. Brain (Puter AI) connected. Hands (Executor) secured.")
         print(f"[SENTINEL] Status: {status_msg}")
         
         if not is_admin_mode:

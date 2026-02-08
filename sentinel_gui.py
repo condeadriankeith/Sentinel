@@ -12,8 +12,8 @@ from PyQt6.QtWidgets import (QApplication, QWidget, QLineEdit, QVBoxLayout, QLab
                              QGraphicsOpacityEffect, QDialog, QCheckBox, QSystemTrayIcon,
                              QMenu, QListWidget, QListWidgetItem, QTabWidget, QFileDialog,
                              QSplitter, QComboBox)
-from PyQt6.QtCore import Qt, pyqtSignal, QObject, QTimer, QSize, QThread, pyqtSlot, QPropertyAnimation, QEasingCurve, QPoint
-from PyQt6.QtGui import QColor, QLinearGradient, QBrush, QPalette, QFont, QIcon, QAction, QDesktopServices, QTextCursor, QShortcut, QKeySequence
+from PyQt6.QtCore import Qt, pyqtSignal, QObject, QTimer, QSize, QThread, pyqtSlot, QPropertyAnimation, QEasingCurve, QPoint, QRectF
+from PyQt6.QtGui import QColor, QLinearGradient, QRadialGradient, QBrush, QPalette, QFont, QIcon, QAction, QDesktopServices, QTextCursor, QShortcut, QKeySequence, QPainter, QPainterPath
 from PyQt6.QtCore import QUrl
 
 # Conditional imports - support both standalone and gateway modes
@@ -25,7 +25,7 @@ except ImportError:
     STANDALONE_AVAILABLE = False
 
 from audit_logger import audit_logger
-from themes import THEMES, get_theme, DARK_THEME, LIGHT_THEME
+from themes import THEMES, get_theme, DARK_THEME, LIGHT_THEME, NEO_THEME, DEFAULT_THEME
 from prompt_templates import ALL_TEMPLATES, get_all_categories, get_templates_by_category
 from undo_manager import undo_manager
 
@@ -190,7 +190,6 @@ class GradientBar(QFrame):
         self.setFixedHeight(3)
     
     def paintEvent(self, event):
-        from PyQt6.QtGui import QPainter
         painter = QPainter(self)
         grad = QLinearGradient(0, 0, self.width(), 0)
         grad.setColorAt(0.0, QColor("#FF6464")) # Red
@@ -199,6 +198,84 @@ class GradientBar(QFrame):
         painter.setBrush(QBrush(grad))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRect(self.rect())
+
+
+class GradientOrb(QWidget):
+    """Animated soft gradient orb - Neo AI style."""
+    def __init__(self, parent=None, colors=None):
+        super().__init__(parent)
+        self.setFixedSize(120, 120)
+        self.colors = colors or {"orb_start": "#FDBA74", "orb_end": "#F97316"}
+        self.pulse_value = 0.0
+        self.pulse_direction = 1
+        
+        # Pulse animation timer
+        self.pulse_timer = QTimer(self)
+        self.pulse_timer.timeout.connect(self.update_pulse)
+        self.pulse_timer.start(50)  # 20 FPS
+    
+    def set_colors(self, colors):
+        self.colors = colors
+        self.update()
+    
+    def update_pulse(self):
+        self.pulse_value += 0.03 * self.pulse_direction
+        if self.pulse_value >= 1.0:
+            self.pulse_direction = -1
+        elif self.pulse_value <= 0.0:
+            self.pulse_direction = 1
+        self.update()
+    
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        
+        # Calculate pulse effect
+        pulse_offset = self.pulse_value * 5
+        center_x = self.width() / 2
+        center_y = self.height() / 2
+        radius = min(self.width(), self.height()) / 2 - 10 + pulse_offset
+        
+        # Outer glow (soft)
+        for i in range(3):
+            glow_radius = radius + (3 - i) * 15
+            glow_color = QColor(self.colors.get("orb_end", "#F97316"))
+            glow_color.setAlpha(int(20 * (i + 1)))
+            painter.setBrush(QBrush(glow_color))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QRectF(
+                center_x - glow_radius,
+                center_y - glow_radius,
+                glow_radius * 2,
+                glow_radius * 2
+            ))
+        
+        # Main orb with radial gradient
+        grad = QRadialGradient(center_x, center_y - radius * 0.3, radius * 1.2)
+        grad.setColorAt(0.0, QColor(self.colors.get("orb_start", "#FDBA74")))
+        grad.setColorAt(0.5, QColor(self.colors.get("orb_end", "#F97316")))
+        grad.setColorAt(1.0, QColor(self.colors.get("orb_end", "#F97316")).darker(110))
+        
+        painter.setBrush(QBrush(grad))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(QRectF(
+            center_x - radius,
+            center_y - radius,
+            radius * 2,
+            radius * 2
+        ))
+        
+        # Inner highlight (soft white glow at top)
+        highlight = QRadialGradient(center_x - radius * 0.2, center_y - radius * 0.3, radius * 0.6)
+        highlight.setColorAt(0.0, QColor(255, 255, 255, 80))
+        highlight.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.setBrush(QBrush(highlight))
+        painter.drawEllipse(QRectF(
+            center_x - radius * 0.8,
+            center_y - radius * 0.8,
+            radius * 1.2,
+            radius * 1.0
+        ))
 
 class ToastNotification(QWidget):
     """A floating, fading notification message."""
@@ -610,8 +687,8 @@ class ActionHistoryPanel(QWidget):
 class SentinelOverlay(QWidget):
     def __init__(self):
         super().__init__()
-        self.current_theme_name = "dark"
-        self.current_theme = DARK_THEME
+        self.current_theme_name = DEFAULT_THEME
+        self.current_theme = get_theme(DEFAULT_THEME)
         self.init_backend()
         self.init_ui()
         self.init_tray()
@@ -659,7 +736,13 @@ class SentinelOverlay(QWidget):
                 self.validator = SecurityValidator()
                 self.toolkit = Toolkit(self.validator)
                 self.is_admin = self.toolkit.is_admin()
-                audit_logger.log_event("MODE", "Standalone mode active")
+                
+                # Start the Puter.js browser bridge
+                from orchestrator_agent import init_bridge_sync
+                print("[Sentinel] Starting Puter.js browser bridge...")
+                init_bridge_sync()
+                
+                audit_logger.log_event("MODE", "Standalone mode active with Puter.js bridge")
             except Exception as e:
                 QMessageBox.critical(self, "Startup Error", f"Backend Init Failed: {e}")
                 sys.exit(1)
@@ -875,19 +958,56 @@ class SentinelOverlay(QWidget):
 
         self.card_layout.addWidget(self.header_frame)
 
-        # 2. Input Area
-        input_container = QWidget()
-        input_layout = QVBoxLayout(input_container)
-        input_layout.setContentsMargins(10, 5, 10, 10)
+        # 2. Welcome orb area (shown when no output)
+        self.welcome_container = QWidget()
+        self.welcome_container.setStyleSheet("background: transparent;")
+        welcome_layout = QVBoxLayout(self.welcome_container)
+        welcome_layout.setContentsMargins(0, 30, 0, 20)
+        welcome_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         
+        # Gradient orb
+        self.gradient_orb = GradientOrb(colors=self.current_theme.get("colors", {}))
+        welcome_layout.addWidget(self.gradient_orb, alignment=Qt.AlignmentFlag.AlignCenter)
+        
+        # Welcome message
+        self.welcome_label = QLabel("Ask me anything...")
+        self.welcome_label.setStyleSheet(f"""
+            color: {self.current_theme['colors'].get('foreground_secondary', '#6B7280')};
+            font-size: 14px;
+            margin-top: 10px;
+        """)
+        self.welcome_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        welcome_layout.addWidget(self.welcome_label)
+        
+        self.card_layout.addWidget(self.welcome_container)
+
+        # 3. Input Area (Modern rounded with button)
+        input_container = QWidget()
+        input_container.setStyleSheet("background: transparent;")
+        input_layout = QHBoxLayout(input_container)
+        input_layout.setContentsMargins(15, 10, 15, 15)
+        input_layout.setSpacing(10)
+        
+        # Input field
         self.input_field = HistoryInput()
+        self.input_field.setPlaceholderText("Ask Sentinel...")
         self.input_field.returnPressed.connect(self.start_processing)
         input_layout.addWidget(self.input_field)
         
+        # Send button
+        self.btn_send = QPushButton("↑")
+        self.btn_send.setObjectName("primary")
+        self.btn_send.setFixedSize(40, 40)
+        self.btn_send.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_send.setToolTip("Send message")
+        self.btn_send.clicked.connect(self.start_processing)
+        input_layout.addWidget(self.btn_send)
+        
         self.card_layout.addWidget(input_container)
 
-        # 3. Branding Line
+        # 4. Branding Line (subtle)
         self.gradient = GradientBar()
+        self.gradient.setFixedHeight(2)
         self.card_layout.addWidget(self.gradient)
 
         # 4. Output Area with Action History (Collapsible)
@@ -961,6 +1081,8 @@ class SentinelOverlay(QWidget):
         if hasattr(self, 'btn_theme'):
             if theme_name == "dark":
                 self.btn_theme.setText("🌙")
+            elif theme_name == "neo":
+                self.btn_theme.setText("✨")
             else:
                 self.btn_theme.setText("☀️")
         
@@ -971,10 +1093,25 @@ class SentinelOverlay(QWidget):
         # Update action history if exists
         if hasattr(self, 'action_history'):
             self.action_history.colors = self.current_theme["colors"]
+        
+        # Update gradient orb colors
+        if hasattr(self, 'gradient_orb'):
+            self.gradient_orb.set_colors(self.current_theme.get("colors", {}))
+        
+        # Update welcome label color
+        if hasattr(self, 'welcome_label'):
+            self.welcome_label.setStyleSheet(f"""
+                color: {self.current_theme['colors'].get('foreground_secondary', '#6B7280')};
+                font-size: 14px;
+                margin-top: 10px;
+            """)
 
     def toggle_theme(self):
-        """Toggle between dark and light themes."""
-        new_theme = "light" if self.current_theme_name == "dark" else "dark"
+        """Cycle through neo, dark, and light themes."""
+        theme_cycle = ["neo", "dark", "light"]
+        current_idx = theme_cycle.index(self.current_theme_name) if self.current_theme_name in theme_cycle else 0
+        new_idx = (current_idx + 1) % len(theme_cycle)
+        new_theme = theme_cycle[new_idx]
         self.apply_theme(new_theme)
         self.show_toast(f"Switched to {new_theme} theme")
 
