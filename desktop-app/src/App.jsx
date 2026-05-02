@@ -1,5 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
-import { Send, Terminal, Shield, Play, Square, Loader2 } from 'lucide-react';
+import { Send, Terminal, Shield, Play, Square, Loader2, Undo2, Ban } from 'lucide-react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import './index.css';
 
 function App() {
@@ -29,14 +31,11 @@ function App() {
     setSessionInfo(prev => ({ ...prev, status: 'connecting' }));
 
     // In a real scenario, this connects to the python gateway
-    // Assuming gateway is running on 8000
     const ws = new WebSocket('ws://localhost:8000/ws/tauri-client-' + Math.floor(Math.random() * 1000));
 
     ws.onopen = () => {
       setIsConnected(true);
       setSessionInfo(prev => ({ ...prev, status: 'connected' }));
-
-      // We can also connect the HTTP side if needed
     };
 
     ws.onmessage = (event) => {
@@ -65,7 +64,6 @@ function App() {
         break;
 
       case 'plan_review':
-        // The AI wants us to review a plan
         setMessages(prev => [...prev, {
           id: Date.now(),
           role: 'system',
@@ -78,27 +76,41 @@ function App() {
         break;
 
       case 'tool_log':
-        // A tool has started
-        setMessages(prev => {
-          // Update the last assistant message or add a new one
-          return [...prev, {
-            id: Date.now(),
-            role: 'system',
-            type: 'log',
-            action: data.action,
-            status: data.status
-          }];
-        });
+        setMessages(prev => [...prev, {
+          id: Date.now(),
+          role: 'system',
+          type: 'log',
+          action: data.action,
+          status: data.status
+        }]);
         break;
 
       case 'tool_result':
-        // A tool has finished
         setMessages(prev => [...prev, {
             id: Date.now(),
             role: 'system',
             type: 'result',
             action: data.action,
             result: data.result
+        }]);
+        break;
+
+      case 'thought':
+        setMessages(prev => [...prev, {
+            id: Date.now(),
+            role: 'assistant',
+            type: 'thought',
+            content: data.thought
+        }]);
+        break;
+
+      case 'undo_result':
+         setMessages(prev => [...prev, {
+            id: Date.now(),
+            role: 'system',
+            type: 'result',
+            action: { type: 'undo' },
+            result: data.message
         }]);
         break;
 
@@ -144,12 +156,31 @@ function App() {
       approved: approved
     }));
 
-    // Remove the plan prompt from the UI or mark it answered
     setMessages(prev => prev.map(msg =>
       msg.type === 'plan' ? { ...msg, type: 'plan_answered', approved } : msg
     ));
 
     if (approved) setIsProcessing(true);
+  };
+
+  const handleUndo = () => {
+    if (!isConnected) return;
+    wsRef.current.send(JSON.stringify({
+      type: 'undo',
+      session_id: sessionInfo.id
+    }));
+  };
+
+  const handleStop = () => {
+     if (!isConnected) return;
+     wsRef.current.send(JSON.stringify({
+      type: 'stop',
+      session_id: sessionInfo.id
+    }));
+    setIsProcessing(false);
+    setMessages(prev => [...prev, {
+      id: Date.now(), role: 'system', type: 'error', content: 'Execution stopped by user.'
+    }]);
   };
 
   return (
@@ -167,11 +198,26 @@ function App() {
         </div>
 
         <div className="flex items-center gap-4 text-sm">
-          <div className="flex items-center gap-2">
+          <button
+            onClick={handleUndo}
+            className="p-1.5 text-gray-400 hover:text-white bg-[#222] hover:bg-[#333] rounded transition-colors"
+            title="Undo Last File Action"
+          >
+            <Undo2 size={16} />
+          </button>
+          <button
+            onClick={handleStop}
+            disabled={!isProcessing}
+            className="p-1.5 text-red-400 hover:text-white bg-red-950/30 hover:bg-red-900/50 disabled:opacity-50 disabled:hover:bg-red-950/30 rounded transition-colors"
+            title="Stop Execution"
+          >
+            <Ban size={16} />
+          </button>
+
+          <div className="flex items-center gap-2 border-l border-[#333] pl-4">
             <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.6)]' : 'bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.6)]'}`}></div>
             <span className="text-[#888]">{isConnected ? 'Connected' : 'Disconnected'}</span>
           </div>
-          <Shield size={16} className="text-[#888]" />
         </div>
       </header>
 
@@ -189,7 +235,7 @@ function App() {
 
         {messages.map((msg) => (
           <div key={msg.id} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-            <div className={`max-w-[80%] rounded-xl p-4 ${
+            <div className={`max-w-[85%] rounded-xl p-4 ${
               msg.role === 'user'
                 ? 'bg-[#2a2a2a] border border-[#444]'
                 : msg.type === 'plan'
@@ -201,7 +247,14 @@ function App() {
 
               {/* User Message */}
               {msg.role === 'user' && (
-                <div className="text-[15px] leading-relaxed">{msg.content}</div>
+                <div className="text-[15px] leading-relaxed whitespace-pre-wrap">{msg.content}</div>
+              )}
+
+               {/* Assistant Thought Message */}
+               {msg.type === 'thought' && (
+                <div className="text-[15px] leading-relaxed prose prose-invert prose-p:my-1 prose-pre:bg-[#000] prose-pre:border prose-pre:border-[#333]">
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
+                </div>
               )}
 
               {/* Error Message */}
@@ -274,9 +327,9 @@ function App() {
 
               {/* Tool Result */}
               {msg.type === 'result' && (
-                <div className="flex flex-col gap-2">
-                  <span className="text-xs uppercase tracking-wider text-[#A46DD6] font-bold">{msg.action.type}</span>
-                  <div className="font-mono text-[13px] text-green-400 bg-black/40 p-3 rounded overflow-x-auto whitespace-pre-wrap border border-green-900/30">
+                <div className="flex flex-col gap-2 w-full">
+                  <span className="text-xs uppercase tracking-wider text-[#A46DD6] font-bold">{msg.action.type} Result</span>
+                  <div className="font-mono text-[13px] text-green-400 bg-black/40 p-3 rounded overflow-x-auto whitespace-pre-wrap border border-green-900/30 max-h-96">
                     {typeof msg.result === 'object' ? JSON.stringify(msg.result, null, 2) : msg.result}
                   </div>
                 </div>

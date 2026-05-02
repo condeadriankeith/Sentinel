@@ -25,6 +25,7 @@
   },
   "bundle": {
     "active": true,
+    "externalBin": ["sentinel-backend"],
     "targets": "all",
     "icon": [
       "icons/32x32.png",

@@ -223,7 +223,7 @@ class AdaptiveGridExecutor:
             name="GridScheduler"
         )
         self._scheduler_thread.start()
-        
+        self.stop_requested = False
         audit_logger.log_event("GRID_STARTUP", f"Adaptive Grid initialized with {len(LaneType)} lanes.")
 
     def set_toolkit(self, toolkit: 'Toolkit'):
@@ -246,6 +246,7 @@ class AdaptiveGridExecutor:
     def submit_plan(self, actions: List[Dict[str, Any]], callback: Callable = None, on_task_complete: Callable = None) -> List[str]:
         """Submits a list of actions (a DAG) to the grid."""
         task_ids = []
+        self.stop_requested = False
         with self._task_lock:
             for action in actions:
                 # Use provided task_id or generate one
@@ -279,6 +280,9 @@ class AdaptiveGridExecutor:
     def _scheduler(self):
         """Monitors pending tasks and dispatches them to lanes when dependencies are met."""
         while self._running:
+            if getattr(self, 'stop_requested', False):
+                time.sleep(0.5)
+                continue
             try:
                 tasks_to_dispatch = []
                 with self._task_lock:

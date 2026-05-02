@@ -503,6 +503,20 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
                 elif msg_type == "ping":
                     await websocket.send_json({"type": "pong"})
 
+                elif msg_type == "undo":
+                    from undo_manager import undo_manager
+                    success, message = undo_manager.undo_last()
+                    await websocket.send_json({
+                        "type": "undo_result",
+                        "success": success,
+                        "message": message
+                    })
+
+                elif msg_type == "stop":
+                    if state.executor:
+                        state.executor.stop_requested = True
+                        print("[Gateway] Execution stop requested by user.")
+
             except WebSocketDisconnect:
                 print(f"[WS] Client disconnected: {client_id}")
                 audit_logger.log_event("WS_DISCONNECT", f"Client disconnected: {client_id}")
