@@ -312,14 +312,17 @@ async def process_query(session_id: str, query: str, websocket: WebSocket):
         completion_event = asyncio.Event()
         pending_tasks = set()
         
+        # Optimize lookups
+        actions_dict = {a.get("task_id", f"unknown_{i}"): a for i, a in enumerate(actions)}
+
         def on_task_finish(tid, status, result, error):
             # This is called from a worker thread
             # We need to send the result back via WebSocket
             # Since websocket.send_json is async, we use the event loop
             
             async def notify():
-                # Find the original action for this task
-                action = next((a for a in actions if a.get("task_id") == tid), {"task_id": tid})
+                # Use O(1) dictionary lookup instead of linear scan
+                action = actions_dict.get(tid, {"task_id": tid})
                 
                 await websocket.send_json({
                     "type": "tool_result",

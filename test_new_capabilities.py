@@ -1,4 +1,37 @@
 
+import sys
+from unittest.mock import MagicMock
+sys.modules['wikipedia'] = MagicMock()
+sys.modules['bs4'] = MagicMock()
+
+sys.modules['yfinance'] = MagicMock()
+sys.modules['deep_translator'] = MagicMock()
+sys.modules['gnews'] = MagicMock()
+sys.modules['qrcode'] = MagicMock()
+sys.modules['langdetect'] = MagicMock()
+sys.modules['PyPDF2'] = MagicMock()
+sys.modules['matplotlib'] = MagicMock()
+sys.modules['matplotlib.pyplot'] = MagicMock()
+sys.modules['youtubesearchpython'] = MagicMock()
+sys.modules['faker'] = MagicMock()
+
+sys.modules['pandas'] = MagicMock()
+sys.modules['docx'] = MagicMock()
+sys.modules['fpdf'] = MagicMock()
+
+sys.modules['ddgs'] = MagicMock()
+
+sys.modules['pywinauto'] = MagicMock()
+
+
+
+
+
+import sys
+from unittest.mock import MagicMock
+sys.modules['pyautogui'] = MagicMock()
+sys.modules['pygetwindow'] = MagicMock()
+
 import os
 import sys
 import time

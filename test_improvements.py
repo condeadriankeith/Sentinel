@@ -1,3 +1,8 @@
+
+import sys
+from unittest.mock import MagicMock
+sys.modules['pyautogui'] = MagicMock()
+sys.modules['pygetwindow'] = MagicMock()
 import sys
 import time
 from orchestrator_agent import OrchestratorAgent

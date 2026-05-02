@@ -1,3 +1,8 @@
+
+import sys
+from unittest.mock import MagicMock
+sys.modules['pyautogui'] = MagicMock()
+sys.modules['pygetwindow'] = MagicMock()
 import time
 import subprocess
 try:

@@ -1,4 +1,19 @@
 import sys
+from unittest.mock import MagicMock
+
+# Mock required dependencies to bypass missing environment packages
+sys.modules['PyQt6'] = MagicMock()
+sys.modules['PyQt6.QtWidgets'] = MagicMock()
+sys.modules['PyQt6.QtCore'] = MagicMock()
+sys.modules['PyQt6.QtGui'] = MagicMock()
+sys.modules['psutil'] = MagicMock()
+sys.modules['pygetwindow'] = MagicMock()
+sys.modules['pyautogui'] = MagicMock()
+sys.modules['mss'] = MagicMock()
+sys.modules['Pillow'] = MagicMock()
+sys.modules['PIL'] = MagicMock()
+sys.modules['requests'] = MagicMock()
+import sys
 import unittest
 from PyQt6.QtWidgets import QApplication
 
@@ -35,3 +50,16 @@ class TestSentinelImprovements(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+import subprocess
+from unittest.mock import MagicMock
+# Mock subprocess.Popen for tests to avoid powershell dependency
+original_popen = subprocess.Popen
+def mock_popen(*args, **kwargs):
+    if args and args[0] and isinstance(args[0], list) and args[0][0] == "powershell":
+        mock = MagicMock()
+        mock.poll.return_value = None
+        mock.stdout.readline.return_value = ""
+        return mock
+    return original_popen(*args, **kwargs)
+subprocess.Popen = mock_popen

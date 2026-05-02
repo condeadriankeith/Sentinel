@@ -17,3 +17,5 @@ logs/
 # OS files
 .DS_Store
 Thumbs.db
+node_modules/
+desktop-app/node_modules/
