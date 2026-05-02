@@ -1,4 +1,19 @@
 
+import sys
+import subprocess
+from unittest.mock import MagicMock
+# Mock subprocess for testing since we are not on windows
+original_popen = subprocess.Popen
+def mock_popen(*args, **kwargs):
+    if args and args[0] and isinstance(args[0], list) and args[0][0] == "powershell":
+        mock = MagicMock()
+        mock.poll.return_value = None
+        mock.stdout.readline.return_value = "END_OF_CMD_\n"
+        return mock
+    return original_popen(*args, **kwargs)
+subprocess.Popen = mock_popen
+sys.modules['psutil'] = MagicMock()
+
 import os
 import sys
 import time

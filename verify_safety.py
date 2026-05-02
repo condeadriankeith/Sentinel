@@ -1,3 +1,18 @@
+import sys
+from unittest.mock import MagicMock
+
+# Mock required dependencies to bypass missing environment packages
+sys.modules['PyQt6'] = MagicMock()
+sys.modules['PyQt6.QtWidgets'] = MagicMock()
+sys.modules['PyQt6.QtCore'] = MagicMock()
+sys.modules['PyQt6.QtGui'] = MagicMock()
+sys.modules['psutil'] = MagicMock()
+sys.modules['pygetwindow'] = MagicMock()
+sys.modules['pyautogui'] = MagicMock()
+sys.modules['mss'] = MagicMock()
+sys.modules['Pillow'] = MagicMock()
+sys.modules['PIL'] = MagicMock()
+sys.modules['requests'] = MagicMock()
 import unittest
 import os
 import shutil

@@ -361,10 +361,10 @@ You are currently in 'Conversational Mode' -> focused on fast, helpful, and natu
         if not transcript:
             return "No conversation to consolidate."
         
-        transcript_text = "\n".join([
+        transcript_text = "\n".join(
             f"{msg.get('role', 'unknown')}: {msg.get('content', '')[:200]}"
             for msg in transcript
-        ])
+        )
         
         consolidation_prompt = f"""
 {self.system_prompt}

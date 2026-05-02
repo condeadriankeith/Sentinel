@@ -1,14 +1,15 @@
 {
   "allowed_commands": [
-    "*"
+    "dir", "echo", "ls", "pwd"
   ],
   "allowed_write_paths": [
-    "C:/*",
-    "C:\\*"
+    "Sentinel_Sandbox/*"
   ],
   "protected_paths": [
     "C:/Windows/*",
-    "C:/Program Files/*"
+    "C:/Program Files/*",
+    "/etc/*",
+    "/bin/*"
   ],
   "denied_keywords": [
     "format",
